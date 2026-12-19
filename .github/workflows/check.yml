@@ -1,0 +1,19 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends gcc make libc6-dev libmount-dev libblkid-dev uuid-dev rsync shellcheck
+      - name: Run file tests
+        run: |
+          shellcheck dracut/*.sh tests/*.sh
+          make CFLAGS="-O2 -g -Werror" test
+          make install DESTDIR="$(mktemp -d)"

@@ -1,0 +1,170 @@
+#include "fsmorph.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/magic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+
+static const char usage[] =
+    "fsmorph " VERSION "  UNSAFE - may cause permanent data loss or boot failure.\n"
+    "  fsmorph plan MOUNT TYPE [DEST] [--fstab FILE]\n"
+    "  fsmorph schedule MOUNT TYPE [DEST] --accept-data-loss\n"
+    "  fsmorph status | cancel\n"
+    "TYPE is xfs, zfs, ext4 or btrfs. DEST is an existing empty UUID=<uuid>\n"
+    "or legacy pool/dataset. Only ext4 to btrfs may omit DEST (in place).\n"
+    "Plans only read fstab. Scheduling queues one dracut reboot shutdown job.\n";
+
+static void describe(const struct job *j)
+{
+    printf("%s: %s (%s) -> %s (%s) at %s\n",
+           j->inplace ? "IN PLACE" : "Copy and verify", j->src.spec, j->src.type,
+           j->dst.spec, j->dst.type, j->point);
+}
+
+static bool memory_fs(const char *dir)
+{
+    struct statfs fs;
+    return !statfs(dir, &fs) && (fs.f_type == TMPFS_MAGIC || fs.f_type == RAMFS_MAGIC);
+}
+
+static int ready(const struct job *j)
+{
+    char modules[16384];
+    if (run("systemctl", "is-active", "--quiet", "dracut-shutdown.service") ||
+        capture(modules, "lsinitrd", "-m") || !strstr(modules, "\nfsmorph\n") ||
+        ((!strcmp(j->src.type, "zfs") || !strcmp(j->dst.type, "zfs")) &&
+         !strstr(modules, "\nfsmorphzfs\n")))
+        return fail("required dracut shutdown modules or service unavailable");
+    return 0;
+}
+
+static bool valid_job(const struct job *j)
+{
+    const struct volume *vols[] = {&j->root, &j->src, &j->dst};
+    for (int i = 0; i < 3; i++) {
+        const struct volume *v = vols[i];
+        if (!memchr(v->type, 0, sizeof v->type) || !memchr(v->spec, 0, SPEC) ||
+            !memchr(v->path, 0, SPEC) || !memchr(v->uuid, 0, sizeof v->uuid))
+            return false;
+    }
+    if (!memchr(j->point, 0, SPEC) || !memchr(j->before, 0, MAX_TABLE) ||
+        !memchr(j->after, 0, MAX_TABLE) || j->inplace > 1 ||
+        (strcmp(j->root.type, "ext4") && strcmp(j->root.type, "xfs")))
+        return false;
+    struct job check = {0};
+    strcpy(check.before, j->before);
+    return !prepare(&check, j->point, j->dst.type, j->inplace ? NULL : j->dst.spec) &&
+           !strcmp(check.src.type, j->src.type) && !strcmp(check.src.spec, j->src.spec) &&
+           !strcmp(check.dst.spec, j->dst.spec) && !strcmp(check.after, j->after);
+}
+
+int schedule(struct job *j)
+{
+    struct stat st;
+    if (geteuid() || !memory_fs("/run/initramfs") ||
+        lstat("/run/initramfs", &st) || !S_ISDIR(st.st_mode) || st.st_uid ||
+        (st.st_mode & 0022) || lstat("/etc/fstab", &st) || !S_ISREG(st.st_mode) ||
+        st.st_nlink != 1 || st.st_uid || (st.st_mode & 0022) ||
+        !lstat("/etc/" BACKUP, &st) || errno != ENOENT)
+        return fail("need root, trusted fstab without a prior backup and a RAM shutdown directory");
+    if (ready(j) || pin_devices(j)) return -1;
+    strcpy(j->version, VERSION);
+    int marker = open("/run/initramfs/.need_shutdown",
+                      O_WRONLY | O_NOFOLLOW | O_CREAT | O_CLOEXEC, 0600);
+    if (marker < 0) return fail("cannot request dracut shutdown: %m");
+    close(marker);
+    char tmp[] = QUEUE ".XXXXXX";
+    int fd = mkstemp(tmp);
+    if (fd < 0) return fail("cannot create job: %m");
+    int rc = write(fd, j, sizeof *j) != sizeof *j || fsync(fd) || link(tmp, QUEUE);
+    if (rc) fail("cannot queue job (already scheduled?): %m");
+    close(fd);
+    unlink(tmp);
+    if (rc) return -1;
+    puts("Queued for the next clean reboot. No reboot initiated. Use fsmorph cancel to disarm.");
+    return 0;
+}
+
+int queue_command(const char *cmd)
+{
+    bool worker = !strcmp(cmd, "_shutdown");
+    const char *path = worker ? "/fsmorph.job" : QUEUE;
+    if (worker && (geteuid() || !memory_fs("/") || access("/shutdown", X_OK)))
+        return fail("worker requires a shutdown initramfs");
+    if (!strcmp(cmd, "cancel")) {
+        if (geteuid() || unlink(path)) return fail("could not cancel pending job");
+        puts("Cancelled.");
+        return 0;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (!worker && errno == ENOENT) {
+            puts("No pending conversion.");
+            return 0;
+        }
+        return fail("cannot open queue: %m");
+    }
+    struct stat st;
+    struct job j;
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == 0 &&
+              !(st.st_mode & 0077) && st.st_size == sizeof j &&
+              read(fd, &j, sizeof j) == sizeof j &&
+              !memcmp(j.version, VERSION, sizeof VERSION);
+    close(fd);
+    if (!ok || !valid_job(&j)) return fail("invalid or incompatible job");
+    describe(&j);
+    if (!worker) return 0;
+    if (unlink(path)) return fail("cannot consume job: %m");
+    return execute(&j);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+        fputs(usage, stdout);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        puts(VERSION);
+        return 0;
+    }
+    if (clearenv() || setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1))
+        return 1;
+    if (argc == 2 && (!strcmp(argv[1], "status") || !strcmp(argv[1], "cancel") ||
+                      !strcmp(argv[1], "_shutdown")))
+        return queue_command(argv[1]) != 0;
+    bool plan = argc > 1 && !strcmp(argv[1], "plan");
+    const char *file = "/etc/fstab";
+    if (plan && argc >= 6 && !strcmp(argv[argc-2], "--fstab")) {
+        file = argv[argc-1];
+        argc -= 2;
+    } else if (!plan && argc >= 5 && !strcmp(argv[1], "schedule") &&
+               !strcmp(argv[argc-1], "--accept-data-loss")) {
+        argc--;
+    } else if (!plan) {
+        fputs(usage, stderr);
+        return 2;
+    }
+    if (argc < 4 || argc > 5) {
+        fputs(usage, stderr);
+        return 2;
+    }
+    struct job j = {0};
+    if (read_table(file, j.before) ||
+        prepare(&j, argv[2], argv[3], argc == 5 ? argv[4] : NULL)) return 1;
+    fputs("UNSAFE: permanent data loss or boot failure possible. Verify an independent backup.\n",
+          stderr);
+    if (plan) {
+        describe(&j);
+        puts("Proposed fstab entry (preview only, hardware not checked)");
+        const char *record = j.after + j.preview;
+        printf("%.*s\n", (int)strcspn(record, "\n"), record);
+        return 0;
+    }
+    describe(&j);
+    return schedule(&j) != 0;
+}

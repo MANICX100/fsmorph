@@ -1,0 +1,231 @@
+#include "fsmorph.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <libmount/libmount.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+#include <uuid/uuid.h>
+
+int read_table(const char *path, char *buf)
+{
+    FILE *f = fopen(path, "re");
+    if (!f)
+        return fail("cannot read %s: %m", path);
+    size_t n = fread(buf, 1, MAX_TABLE, f);
+    bool ok = !ferror(f) && n && n < MAX_TABLE && !memchr(buf, 0, n);
+    fclose(f);
+    if (!ok)
+        return fail("empty, invalid or oversized fstab");
+    buf[n] = 0;
+    return 0;
+}
+
+static bool valid_spec(const char *type, const char *spec)
+{
+    if (!spec || strlen(spec) >= SPEC)
+        return false;
+    if (!strcmp(type, "zfs"))
+        return strspn(spec, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                            "0123456789_./-") == strlen(spec) &&
+               spec[0] != '-' && spec[0] != '/' && strchr(spec, '/') &&
+               spec[strlen(spec)-1] != '/' && !strstr(spec, "//");
+    uuid_t id;
+    return (!strcmp(type, "ext4") || !strcmp(type, "xfs") || !strcmp(type, "btrfs")) &&
+           !strncmp(spec, "UUID=", 5) && !uuid_parse(spec + 5, id) && !uuid_is_null(id);
+}
+
+static bool data_path(const char *s)
+{
+    static const char *const protected[] = {
+        "/boot", "/dev", "/etc", "/usr", "/var", "/proc", "/sys", "/run",
+        "/bin", "/sbin", "/lib", "/lib64", "/root", "/tmp", "/efi", NULL
+    };
+    if (!s || *s != '/' || strlen(s) >= SPEC || s[strlen(s)-1] == '/' ||
+        strstr(s, "//") || strstr(s, "/.") || strpbrk(s, "\r\n\t"))
+        return false;
+    for (int i = 0; protected[i]; i++) {
+        size_t n = strlen(protected[i]);
+        if (!strncmp(s, protected[i], n) && (!s[n] || s[n] == '/'))
+            return false;
+    }
+    return true;
+}
+
+static int options(char *out, size_t size, char *opts, const char *from, const char *to)
+{
+    const char *keep = ",defaults,rw,ro,nosuid,nodev,noexec,relatime,noatime,"
+                       "strictatime,nodiratime,sync,dirsync,nofail,noauto,";
+    out[0] = 0;
+    while (opts) {
+        char *opt = strsep(&opts, ",");
+        char token[128];
+        if (!*opt || snprintf(token, sizeof token, ",%s,", opt) >= (int)sizeof token)
+            return fail("invalid mount option");
+        if (!strcmp(from, "xfs") && (!strcmp(opt, "inode64") || !strcmp(opt, "attr2")))
+            continue;
+        if (!strcmp(from, "zfs") && !strcmp(opt, "x-systemd.requires=zfs-import.target"))
+            continue;
+        if (!strstr(keep, token))
+            return fail("review unsupported mount options before migrating");
+        if (strlen(out) + strlen(opt) + 2 > size)
+            return fail("options too long");
+        if (*out)
+            strcat(out, ",");
+        strcat(out, opt);
+    }
+    if (!*out)
+        strcpy(out, "defaults");
+    if (!strcmp(to, "zfs")) {
+        const char *dep = ",x-systemd.requires=zfs-import.target";
+        if (strlen(out) + strlen(dep) >= size)
+            return fail("options too long");
+        strcat(out, dep);
+    }
+    return 0;
+}
+
+// Change just one record, retaining whitespace, comments and unrelated bytes.
+int prepare(struct job *j, const char *point, const char *type, const char *spec)
+{
+    if (!data_path(point))
+        return fail("expected an absolute, non-system data mount point");
+    if (!spec && strcmp(type, "btrfs"))
+        return fail("in place only supports ext4 to btrfs. Supply an existing destination");
+    if (spec && !valid_spec(type, spec))
+        return fail("expected a pool/dataset for zfs or UUID=<uuid> for xfs, ext4 or btrfs");
+    strcpy(j->point, point);
+    j->inplace = !spec;
+    char copy[MAX_TABLE], opts[1024], *cursor = copy, *fields[6] = {0};
+    strcpy(copy, j->before);
+    size_t matches = 0;
+    while (cursor) {
+        char *p = strsep(&cursor, "\n");
+        char *v[6];
+        int n = 0;
+        for (; n < 6; n++) {
+            p += strspn(p, " \t");
+            if (!*p || *p == '#')
+                break;
+            v[n] = strsep(&p, " \t");
+            if (!p) {
+                n++;
+                break;
+            }
+        }
+        if (!n)
+            continue;
+        if (n < 4)
+            return fail("malformed fstab record");
+        char *mp = mnt_unmangle(v[1]);
+        if (!mp)
+            return fail("invalid mount point");
+        bool match = !strcmp(mp, point);
+        bool nested = !strncmp(mp, point, strlen(point)) && mp[strlen(point)] == '/';
+        free(mp);
+        if (nested || (spec && !strcasecmp(v[0], spec)))
+            return fail("nested mount or destination already in fstab");
+        if (!match)
+            continue;
+        if (n != 6 || (p && p[strspn(p, " \t")] && p[strspn(p, " \t")] != '#') ||
+            !valid_spec(v[2], v[0]) || strspn(v[4], "0123456789") != strlen(v[4]) ||
+            strspn(v[5], "0123456789") != strlen(v[5]))
+            return fail("need a six-field UUID or legacy ZFS data mount");
+        memcpy(fields, v, sizeof fields);
+        matches++;
+    }
+    if (matches != 1)
+        return fail("expected exactly one matching fstab mount");
+    // A second record using the same UUID could mount the old volume again
+    // or keep its now-invalid filesystem type after an in-place conversion.
+    for (const char *p = j->before; *p;) {
+        p += strspn(p, " \t");
+        size_t len = strcspn(p, " \t\n");
+        if (p - j->before != fields[0] - copy && len == strlen(fields[0]) &&
+            !strncasecmp(p, fields[0], len))
+            return fail("multiple fstab entries for the source");
+        p += strcspn(p, "\n");
+        if (*p) p++;
+    }
+    if (!strcmp(fields[2], type))
+        return fail("source and destination types must differ");
+    if (!spec && strcmp(fields[2], "ext4"))
+        return fail("in place only supports ext4 to btrfs. Supply an existing destination");
+    if (options(opts, sizeof opts, fields[3], fields[2], type))
+        return -1;
+    strcpy(j->src.spec, fields[0]);
+    strcpy(j->src.type, fields[2]);
+    strcpy(j->dst.spec, spec ? spec : fields[0]);
+    strcpy(j->dst.type, type);
+    j->preview = fields[0] - copy;
+
+    const char *replacement[] = { j->dst.spec, fields[1], type, opts, "0",
+                                  !strcmp(type, "ext4") ? "2" : "0" };
+    size_t prev = 0, used = 0;
+    for (int i = 0; i < 6; i++) {
+        size_t pos = fields[i] - copy, len = strlen(replacement[i]);
+        if (used + pos - prev + len >= MAX_TABLE)
+            return fail("new fstab too long");
+        memcpy(j->after + used, j->before + prev, pos - prev);
+        used += pos - prev;
+        memcpy(j->after + used, replacement[i], len);
+        used += len;
+        prev = pos + strcspn(j->before + pos, " \t\n");
+    }
+    if (used + strlen(j->before + prev) >= MAX_TABLE)
+        return fail("new fstab too long");
+    strcpy(j->after + used, j->before + prev);
+    return 0;
+}
+
+static int attributes(int old, int fresh, const struct stat *st)
+{
+    if (fchown(fresh, st->st_uid, st->st_gid) || fchmod(fresh, st->st_mode & 07777))
+        return -1;
+    char names[65536], value[65536];
+    ssize_t n = flistxattr(old, names, sizeof names);
+    if (n < 0)
+        return -1;
+    for (char *p = names; p < names+n; p += strlen(p)+1) {
+        ssize_t len = fgetxattr(old, p, value, sizeof value);
+        if (len < 0 || fsetxattr(fresh, p, value, len, 0))
+            return -1;
+    }
+    return 0;
+}
+
+int commit_table(const char *dir, const struct job *j)
+{
+    int d = open(dir, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int old = openat(d, "fstab", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    char buf[MAX_TABLE];
+    int fresh = -1, rc = -1;
+    const char *tmp = ".fstab.fsmorph.new";
+    if (old < 0 || fstat(old, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        read(old, buf, sizeof buf) != (ssize_t)strlen(j->before) ||
+        memcmp(buf, j->before, strlen(j->before))) {
+        fail("fstab changed or unsafe. Refusing replacement");
+        goto done;
+    }
+    fresh = openat(d, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    size_t n = strlen(j->after);
+    if (fresh < 0 || write(fresh, j->after, n) != (ssize_t)n ||
+        attributes(old, fresh, &st) || fsync(fresh) ||
+        linkat(d, "fstab", d, BACKUP, 0) || fsync(d) ||
+        renameat(d, tmp, d, "fstab") || fsync(d)) {
+        fail("fstab update failed: %m. Inspect fstab and " BACKUP);
+        if (fresh >= 0)
+            unlinkat(d, tmp, 0);
+        goto done;
+    }
+    rc = 0;
+done:
+    if (fresh >= 0) close(fresh);
+    if (old >= 0) close(old);
+    if (d >= 0) close(d);
+    return rc;
+}
