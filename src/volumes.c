@@ -14,32 +14,46 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
 
 static bool zfs(const struct volume *v)
 {
     return !strcmp(v->type, "zfs");
 }
 
-static int identify(struct volume *v, bool exclusive)
+static int probe(struct volume *v, int fd)
 {
-    int fd = open(v->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (exclusive ? O_EXCL : 0));
-    if (fd < 0)
-        return fail("cannot open %s: %m", v->path);
     int rc = -1;
     blkid_probe p = blkid_new_probe();
     struct stat st;
-    const char *uuid, *type;
+    const char *uuid, *type, *partid;
     if (!p || fstat(fd, &st) || !S_ISBLK(st.st_mode)) goto done;
     v->dev = st.st_rdev;
     char part[128];
     snprintf(part, sizeof part, "/sys/dev/block/%u:%u/partition", major(v->dev), minor(v->dev));
     if (access(part, F_OK) || ioctl(fd, BLKGETDISKSEQ, &v->seq) ||
-        ioctl(fd, BLKGETSIZE64, &v->bytes) || blkid_probe_set_device(p, fd, 0, 0) ||
-        blkid_probe_enable_partitions(p, 1) || blkid_do_safeprobe(p) ||
+        ioctl(fd, BLKGETSIZE64, &v->bytes) || ioctl(fd, BLKSSZGET, &v->sector) ||
+        blkid_probe_set_device(p, fd, 0, 0) || blkid_probe_enable_partitions(p, 1) ||
+        blkid_probe_set_partitions_flags(p, BLKID_PARTS_ENTRY_DETAILS) || blkid_do_safeprobe(p) ||
         blkid_probe_has_value(p, "PTTYPE") ||
         blkid_probe_lookup_value(p, "TYPE", &type, NULL) ||
-        blkid_probe_lookup_value(p, "UUID", &uuid, NULL) ||
-        strlen(uuid) != 36 || strcmp(v->type, type) ||
+        blkid_probe_lookup_value(p, "UUID", &uuid, NULL)) goto done;
+    v->partuuid[0] = 0;
+    if (!blkid_probe_lookup_value(p, "PART_ENTRY_UUID", &partid, NULL)) {
+        if (strlen(partid) >= sizeof v->partuuid) goto done;
+        strcpy(v->partuuid, partid);
+    }
+    if (zfs(v)) {
+        const char *label;
+        if (strcmp(type, "zfs_member") || strlen(uuid) >= sizeof v->pool_id ||
+            blkid_probe_lookup_value(p, "LABEL", &label, NULL) ||
+            strlen(label) != strcspn(v->spec, "/") || strncmp(label, v->spec, strlen(label)))
+            goto done;
+        strcpy(v->pool_id, uuid);
+        rc = 0;
+        goto done;
+    }
+    if (strlen(uuid) != 36 || strcmp(v->type, type) ||
         (*v->spec && strcasecmp(v->spec + 5, uuid))) goto done;
     if (!strcmp(type, "btrfs")) {
         // num_devices in the primary on-disk Btrfs superblock.
@@ -50,8 +64,56 @@ static int identify(struct volume *v, bool exclusive)
     rc = 0;
 done:
     if (p) blkid_free_probe(p);
-    close(fd);
     if (rc) return fail("%s must be an unambiguous, matching, single-device partition", v->path);
+    return 0;
+}
+
+static int identify(struct volume *v, bool exclusive)
+{
+    int fd = open(v->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (exclusive ? O_EXCL : 0));
+    if (fd < 0) return fail("cannot open %s: %m", v->path);
+    int rc = probe(v, fd);
+    close(fd);
+    return rc;
+}
+
+static bool same_volume(const struct volume *a, const struct volume *b)
+{
+    return a->dev == b->dev && a->seq == b->seq && a->bytes == b->bytes &&
+           a->sector == b->sector && !strcmp(a->partuuid, b->partuuid) &&
+           !strcmp(a->uuid, b->uuid) && !strcmp(a->pool_id, b->pool_id);
+}
+
+// Probe the exclusive descriptor that will actually receive the image.
+int open_source(const struct volume *v)
+{
+    struct volume now = *v;
+    int fd = open(v->path, O_RDWR | O_EXCL | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return fail("cannot claim original partition: %m");
+    if (probe(&now, fd) || !same_volume(v, &now)) {
+        close(fd);
+        return fail("partition changed before rewrite");
+    }
+    return fd;
+}
+
+int pool_partition(const struct volume *v, char *path)
+{
+    char pool[SPEC], devices[2048], names[1024], expected[2*SPEC+8];
+    snprintf(pool, sizeof pool, "%.*s", (int)strcspn(v->spec, "/"), v->spec);
+    snprintf(expected, sizeof expected, "%s\n%s\n", pool, v->spec);
+    if (capture(names, "zfs", "list", "-H", "-r", "-t", "all", "-o", "name", pool) ||
+        strcmp(names, expected) ||
+        capture(names, "zfs", "get", "-Hp", "-o", "value", "mountpoint,encryption", pool) ||
+        strcmp(names, "none\noff\n") ||
+        capture(names, "zfs", "get", "-Hp", "-o", "value", "encryption", (char *)v->spec) ||
+        strcmp(names, "off\n") ||
+        capture(devices, "zpool", "list", "-H", "-v", "-P", "-L", "-o", "name", pool))
+        return fail("ZFS rewrite requires one unencrypted dataset and no snapshots or other volumes");
+    char *line = strchr(devices, '\n');
+    if (!line || strncmp(line, "\n\t/dev/", 7) || !strstr(line, "\tONLINE\n") ||
+        strchr(line + 1, '\n')[1] || sscanf(line+2, "%255s", path) != 1)
+        return fail("need exactly one online ZFS partition");
     return 0;
 }
 
@@ -80,14 +142,15 @@ static int pin(struct volume *v, bool offline)
     return identify(v, offline);
 }
 
-static int check_identity(const struct volume *v)
+int check_identity(const struct volume *v)
 {
     struct volume now = *v;
     if (zfs(v)) {
         if (dataset(&now, true)) return -1;
+        if (*v->path && (pool_partition(v, now.path) || strcmp(v->path, now.path) ||
+                         identify(&now, false))) return -1;
     } else if (identify(&now, true)) return -1;
-    if (strcmp(now.uuid, v->uuid) || now.dev != v->dev ||
-        now.seq != v->seq || now.bytes != v->bytes)
+    if (!same_volume(&now, v))
         return fail("volume identity changed");
     return 0;
 }
@@ -126,6 +189,8 @@ int pin_devices(struct job *j)
         pin(&j->src, false)) goto done;
     if (zfs(&j->src)) {
         if (strcmp(mnt_fs_get_source(src), j->src.spec)) goto done;
+        if (j->inplace == REWRITE && (pool_partition(&j->src, j->src.path) ||
+            identify(&j->src, false) || j->src.dev == j->root.dev)) goto done;
     } else {
         struct stat st;
         if (stat(mnt_fs_get_source(src), &st) || st.st_rdev != j->src.dev ||
@@ -160,7 +225,7 @@ static int offline(void)
     return rc == 1 ? 0 : fail("storage still mounted or mount state unknown");
 }
 
-static int check_fs(const struct volume *v)
+int check_fs(const struct volume *v)
 {
     char *path = (char *)v->path;
     if (!strcmp(v->type, "xfs")) return run("xfs_repair", "-n", path);
@@ -169,7 +234,7 @@ static int check_fs(const struct volume *v)
     return 0;
 }
 
-static int attach(const struct volume *v, char *dir, bool ro)
+int attach(const struct volume *v, char *dir, bool ro)
 {
     char *mode = ro ? "ro,nodev,nosuid,noexec" : "rw,nodev,nosuid,noexec";
     if (zfs(v))
@@ -186,17 +251,13 @@ static int attach(const struct volume *v, char *dir, bool ro)
     return 0;
 }
 
-static int detach(const char *dir)
+int detach(const char *dir)
 {
     if (umount(dir)) return fail("unmount %s: %m", dir);
     return 0;
 }
 
-#define ROOT "/fsmorph-root"
-#define SRC "/fsmorph-source"
-#define DST "/fsmorph-destination"
-
-static int root_table(const struct job *j, bool commit)
+int root_table(const struct job *j, bool commit)
 {
     if (check_identity(&j->root) || attach(&j->root, ROOT, !commit)) return -1;
     char buf[MAX_TABLE];
@@ -213,7 +274,7 @@ static int root_table(const struct job *j, bool commit)
     return rc;
 }
 
-static bool simple_tree(const struct volume *v, char *dir)
+bool simple_tree(const struct volume *v, char *dir)
 {
     if (strcmp(v->type, "btrfs")) return true;
     char list[256];
@@ -244,7 +305,9 @@ static int convert(const struct job *j)
     if (offline() || root_table(j, false) || check_identity(&j->src) ||
         (!j->inplace && check_identity(&j->dst)) || check_fs(&j->src))
         return -1;
-    if (j->inplace) {
+    if (j->inplace == REWRITE)
+        return rewrite(j);
+    if (j->inplace == DIRECT) {
         struct volume converted = j->src;
         strcpy(converted.type, "btrfs");
         if (run("btrfs-convert", "--uuid", "copy", "-L", (char *)j->src.path) ||
@@ -276,4 +339,65 @@ cleanup:
     while (n)
         if (rmdir(dirs[--n])) rc = fail("mount point cleanup failed: %m");
     return rc;
+}
+
+// Match the requested partition to exactly one live filesystem, then cross-check
+// its fstab record and the pinned identity. A ZFS mount names a dataset.
+int device_plan(struct job *j, const char *type, const char *path)
+{
+    struct stat st;
+    if (strncmp(path, "/dev/", 5) || stat(path, &st) || !S_ISBLK(st.st_mode))
+        return fail("expected a mounted data partition under /dev");
+    char part[128];
+    snprintf(part, sizeof part, "/sys/dev/block/%u:%u/partition", major(st.st_rdev), minor(st.st_rdev));
+    if (access(part, F_OK)) return fail("whole disks and mapped devices are unsupported");
+    blkid_probe p = blkid_new_probe_from_filename(path);
+    struct libmnt_table *t = mnt_new_table_from_file("/proc/self/mountinfo");
+    struct libmnt_iter *it = mnt_new_iter(MNT_ITER_FORWARD);
+    const char *detected, *pool = NULL, *point = NULL, *partid = NULL;
+    char target[SPEC];
+    int rc = -1;
+    if (!p || !t || !it || blkid_probe_enable_partitions(p, 1) ||
+        blkid_probe_set_partitions_flags(p, BLKID_PARTS_ENTRY_DETAILS) ||
+        blkid_do_safeprobe(p) ||
+        blkid_probe_lookup_value(p, "TYPE", &detected, NULL)) goto done;
+    if (!strcmp(detected, "zfs_member")) {
+        if (blkid_probe_lookup_value(p, "LABEL", &pool, NULL)) goto done;
+        detected = "zfs";
+    }
+    struct libmnt_fs *fs;
+    int next;
+    while (!(next = mnt_table_next_fs(t, it, &fs))) {
+        const char *src = mnt_fs_get_source(fs);
+        if (!src || strcmp(detected, mnt_fs_get_fstype(fs))) continue;
+        if (pool) {
+            if (strcspn(src, "/") != strlen(pool) || strncmp(src, pool, strlen(pool))) continue;
+        } else {
+            struct stat live;
+            if (stat(src, &live) || live.st_rdev != st.st_rdev) continue;
+        }
+        if (point) goto done;
+        point = mnt_fs_get_target(fs);
+    }
+    if (!strcmp(type, "zfs")) {
+        uuid_t id;
+        if (blkid_probe_lookup_value(p, "PART_ENTRY_UUID", &partid, NULL) ||
+            uuid_parse(partid, id) || uuid_is_null(id)) {
+            fail("creating ZFS requires a GPT partition UUID for boot import");
+            goto done;
+        }
+        snprintf(target, sizeof target, POOL_PREFIX "%.36s/data", partid);
+    }
+    if (next != 1 || !point || read_table("/etc/fstab", j->before) ||
+        prepare_same(j, point, type, !strcmp(type, "zfs") ? target : NULL) ||
+        strcmp(j->src.type, detected) ||
+        pin_devices(j) || j->src.dev != st.st_rdev ||
+        (partid && strcmp(partid, j->src.partuuid))) goto done;
+    rc = 0;
+done:
+    if (t) mnt_free_table(t);
+    if (it) mnt_free_iter(it);
+    if (p) blkid_free_probe(p);
+    if (rc) return fail("need one matching mounted data partition and fstab entry");
+    return 0;
 }

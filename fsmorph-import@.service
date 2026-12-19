@@ -1,0 +1,11 @@
+[Unit]
+Description=Import fsmorph ZFS pool %i
+DefaultDependencies=no
+Wants=zfs-import.target
+After=zfs-import.target systemd-udev-trigger.service
+Before=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/fsmorph _import %i
+RemainAfterExit=yes

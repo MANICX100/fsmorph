@@ -1,0 +1,14 @@
+#!/bin/bash
+check() {
+    require_binaries mkfs.ext4 mkfs.xfs mkfs.btrfs || return 1
+    return 255
+}
+depends() {
+    echo fsmorph
+}
+installkernel() {
+    hostonly='' instmods loop
+}
+install() {
+    inst_multiple mkfs.ext4 mkfs.xfs mkfs.btrfs
+}

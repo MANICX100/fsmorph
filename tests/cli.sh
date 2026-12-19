@@ -12,4 +12,10 @@ esac
 cmp "$tmp/table" "$tmp/input"
 if ./fsmorph schedule /data zfs tank/data 2>/dev/null; then exit 1; fi
 if ./fsmorph schedule /data zfs tank/data --fstab "$tmp/table" --accept-data-loss 2>/dev/null; then exit 1; fi
-if ./fsmorph plan /data zfs --fstab "$tmp/table" 2>/dev/null; then exit 1; fi
+./fsmorph plan /data zfs --fstab "$tmp/table" >"$tmp/result"
+case "$(cat "$tmp/result")" in
+    *"FULL REWRITE:"*"fsmorph-import@"*) ;;
+    *) exit 1 ;;
+esac
+if ./fsmorph zfs "$tmp/table" 2>/dev/null; then exit 1; fi
+cmp "$tmp/table" "$tmp/input"

@@ -11,17 +11,20 @@
 
 static const char usage[] =
     "fsmorph " VERSION "  UNSAFE - may cause permanent data loss or boot failure.\n"
+    "  fsmorph TYPE /dev/PARTITION     Stage a same-partition conversion\n"
     "  fsmorph plan MOUNT TYPE [DEST] [--fstab FILE]\n"
     "  fsmorph schedule MOUNT TYPE [DEST] --accept-data-loss\n"
     "  fsmorph status | cancel\n"
     "TYPE is xfs, zfs, ext4 or btrfs. DEST is an existing empty UUID=<uuid>\n"
-    "or legacy pool/dataset. Only ext4 to btrfs may omit DEST (in place).\n"
+    "or legacy pool/dataset for a separate copy. Only ext4 to btrfs uses\n"
+    "a direct conversion. Other same-partition routes rewrite the partition.\n"
     "Plans only read fstab. Scheduling queues one dracut reboot shutdown job.\n";
 
 static void describe(const struct job *j)
 {
     printf("%s: %s (%s) -> %s (%s) at %s\n",
-           j->inplace ? "IN PLACE" : "Copy and verify", j->src.spec, j->src.type,
+           j->inplace == REWRITE ? "FULL REWRITE" : j->inplace ? "IN PLACE" : "Copy and verify",
+           j->src.spec, j->src.type,
            j->dst.spec, j->dst.type, j->point);
 }
 
@@ -36,6 +39,7 @@ static int ready(const struct job *j)
     char modules[16384];
     if (run("systemctl", "is-active", "--quiet", "dracut-shutdown.service") ||
         capture(modules, "lsinitrd", "-m") || !strstr(modules, "\nfsmorph\n") ||
+        (j->inplace == REWRITE && !strstr(modules, "\nfsmorphimage\n")) ||
         ((!strcmp(j->src.type, "zfs") || !strcmp(j->dst.type, "zfs")) &&
          !strstr(modules, "\nfsmorphzfs\n")))
         return fail("required dracut shutdown modules or service unavailable");
@@ -48,16 +52,21 @@ static bool valid_job(const struct job *j)
     for (int i = 0; i < 3; i++) {
         const struct volume *v = vols[i];
         if (!memchr(v->type, 0, sizeof v->type) || !memchr(v->spec, 0, SPEC) ||
-            !memchr(v->path, 0, SPEC) || !memchr(v->uuid, 0, sizeof v->uuid))
+            !memchr(v->path, 0, SPEC) || !memchr(v->uuid, 0, sizeof v->uuid) ||
+            !memchr(v->pool_id, 0, sizeof v->pool_id) ||
+            !memchr(v->partuuid, 0, sizeof v->partuuid))
             return false;
     }
     if (!memchr(j->point, 0, SPEC) || !memchr(j->before, 0, MAX_TABLE) ||
-        !memchr(j->after, 0, MAX_TABLE) || j->inplace > 1 ||
+        !memchr(j->after, 0, MAX_TABLE) || j->inplace > REWRITE ||
         (strcmp(j->root.type, "ext4") && strcmp(j->root.type, "xfs")))
         return false;
     struct job check = {0};
     strcpy(check.before, j->before);
-    return !prepare(&check, j->point, j->dst.type, j->inplace ? NULL : j->dst.spec) &&
+    int rc = j->inplace == REWRITE ?
+             prepare_same(&check, j->point, j->dst.type, j->dst.spec) :
+             prepare(&check, j->point, j->dst.type, j->inplace ? NULL : j->dst.spec);
+    return !rc && check.inplace == j->inplace &&
            !strcmp(check.src.type, j->src.type) && !strcmp(check.src.spec, j->src.spec) &&
            !strcmp(check.dst.spec, j->dst.spec) && !strcmp(check.after, j->after);
 }
@@ -71,7 +80,7 @@ int schedule(struct job *j)
         st.st_nlink != 1 || st.st_uid || (st.st_mode & 0022) ||
         !lstat("/etc/" BACKUP, &st) || errno != ENOENT)
         return fail("need root, trusted fstab without a prior backup and a RAM shutdown directory");
-    if (ready(j) || pin_devices(j)) return -1;
+    if (ready(j) || (!j->src.dev && pin_devices(j))) return -1;
     strcpy(j->version, VERSION);
     int marker = open("/run/initramfs/.need_shutdown",
                       O_WRONLY | O_NOFOLLOW | O_CREAT | O_CLOEXEC, 0600);
@@ -85,7 +94,33 @@ int schedule(struct job *j)
     close(fd);
     unlink(tmp);
     if (rc) return -1;
-    puts("Queued for the next clean reboot. No reboot initiated. Use fsmorph cancel to disarm.");
+    puts("Queued for the next clean reboot. Use fsmorph cancel to disarm.");
+    return 0;
+}
+
+static int interactive(struct job *j, const char *path)
+{
+    describe(j);
+    const char *record = j->after + j->preview;
+    printf("Proposed fstab entry\n%.*s\n", (int)strcspn(record, "\n"), record);
+    if (j->inplace == REWRITE)
+        puts("This builds a new filesystem in RAM or on the root filesystem, then\n"
+             "overwrites the original partition. An interruption can destroy all data.");
+    puts("Use at your own risk. The authors accept no responsibility for data loss\n"
+         "or damage to your computer. Verify your backup first.");
+    char answer[64];
+    printf("Type CONVERT to queue %s, or press Enter to cancel: ", path);
+    fflush(stdout);
+    if (!fgets(answer, sizeof answer, stdin) || strcmp(answer, "CONVERT\n")) {
+        puts("Cancelled. No job queued.");
+        return 0;
+    }
+    if (schedule(j)) return -1;
+    printf("Reboot now or later? [now/Later] ");
+    fflush(stdout);
+    if (fgets(answer, sizeof answer, stdin) && !strcmp(answer, "now\n"))
+        return run("systemctl", "reboot");
+    puts("Reboot deferred.");
     return 0;
 }
 
@@ -137,6 +172,14 @@ int main(int argc, char **argv)
     if (argc == 2 && (!strcmp(argv[1], "status") || !strcmp(argv[1], "cancel") ||
                       !strcmp(argv[1], "_shutdown")))
         return queue_command(argv[1]) != 0;
+    if (argc == 3 && !strcmp(argv[1], "_import"))
+        return import_pool(argv[2]) != 0;
+    struct job j = {0};
+    if (argc == 3 && (!strcmp(argv[1], "xfs") || !strcmp(argv[1], "zfs") ||
+                      !strcmp(argv[1], "ext4") || !strcmp(argv[1], "btrfs"))) {
+        if (geteuid()) return fail("run as root to stage a conversion") != 0;
+        return device_plan(&j, argv[1], argv[2]) || interactive(&j, argv[2]);
+    }
     bool plan = argc > 1 && !strcmp(argv[1], "plan");
     const char *file = "/etc/fstab";
     if (plan && argc >= 6 && !strcmp(argv[argc-2], "--fstab")) {
@@ -153,9 +196,9 @@ int main(int argc, char **argv)
         fputs(usage, stderr);
         return 2;
     }
-    struct job j = {0};
     if (read_table(file, j.before) ||
-        prepare(&j, argv[2], argv[3], argc == 5 ? argv[4] : NULL)) return 1;
+        (plan && argc == 4 ? prepare_same(&j, argv[2], argv[3], NULL) :
+         prepare(&j, argv[2], argv[3], argc == 5 ? argv[4] : NULL))) return 1;
     fputs("UNSAFE: permanent data loss or boot failure possible. Verify an independent backup.\n",
           stderr);
     if (plan) {

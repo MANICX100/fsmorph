@@ -1,0 +1,39 @@
+# Reboot jobs
+
+**A same-partition rewrite can cause total data loss.** Use disposable systems and keep recovery media, an independent backup and a working boot entry. Console access matters because a large job can run for hours with normal services stopped.
+
+## Linux requirements
+
+fsmorph runs on systemd systems with dracut shutdown support. The build needs Linux headers with BLKGETDISKSEQ and LOOP_CONFIGURE. On Fedora the library development packages are libblkid-devel, libmount-devel and libuuid-devel.
+
+| Component | Purpose |
+|---|---|
+| util-linux, kmod, rsync with ACL and xattr support | Mounts, drivers, file copy and checksum verification |
+| e2fsprogs, xfsprogs, btrfs-progs | Filesystem checks, image creation and direct ext4 conversion |
+| OpenZFS kernel module, zfs, zpool, mount.zfs | Required for ZFS routes |
+| dracut-shutdown.service | Restores the shutdown environment before systemd releases the original root |
+
+Installation adds the CLI, the optional dracut modules and a systemd template for importing pools created by fsmorph. The running kernel's active initramfs must contain the matching worker. The following example rebuilds the current boot image on a system using standard dracut image paths. **It replaces a boot image.** Keep a bootable recovery entry first. Use the distribution's deployment procedure for custom layouts.
+
+```sh
+doas dracut --force --add 'fsmorph fsmorphimage fsmorphzfs' --kver "$(uname -r)"
+```
+
+Omit `fsmorphzfs` for installations without OpenZFS. Check `lsinitrd -m` and `systemctl is-active dracut-shutdown.service`. Rebuild after upgrades or kernel changes. The scheduler checks module names. A stale or missing shutdown image can still prevent execution.
+
+## Storage layouts
+
+- The operating system lives on a separate plain XFS or ext4 partition. A data partition must be mounted once with a single six-field fstab entry using `UUID=...` or a legacy ZFS dataset name. Unsupported options, nested mounts and duplicate source records stop the plan.
+- A ZFS source needs one online partition, an empty pool root with `mountpoint=none` and one unencrypted dataset with `mountpoint=legacy`, POSIX ACLs and xattrs. The pool must stay imported until the shutdown worker runs. The worker checks the pool and exports it before writing. No forced import is used.
+- A new ZFS pool uses the GPT partition UUID in its name. Its legacy dataset is `fsmorph_<partition-uuid>/data`. The fstab dependency starts an import service for that pool during boot. The service uses the partition UUID link if the pool is absent. Existing datasets used for separate copies need normal boot import configured.
+- A separate destination must be unmounted and empty. An empty lost+found directory is allowed. A block destination is specified by UUID, for example `fsmorph plan /data ext4 UUID=168181e3-82ee-49e1-9df1-b5692f468721`. The plan command reads fstab only and uses illustrative new identifiers for rewrites. The device command resolves the actual partition and shows the final record before confirmation.
+- Space estimates use source filesystem usage. Compression, sparse files, metadata and sharing can make actual needs differ. The worker uses a tmpfs capped at half of free memory if the estimate plus 256 MiB fits. Otherwise it checks for the estimate plus 128 MiB on root. A failed staging or verification step aborts before the rewrite. A disk-backed image can temporarily fill root and can leave sensitive data in its free space.
+- [rsync](https://download.samba.org/pub/rsync/rsync.1) preserves numeric ownership, permissions, hard links, symbolic links, POSIX ACLs and supported extended attributes. Snapshots, quotas, reflink sharing, project IDs and filesystem-specific properties do not transfer. Review security labels, custom mount units and references to the old UUID outside fstab.
+
+## Shutdown and recovery
+
+The one-shot queue lives in RAM under `/run/initramfs`. Poweroff and reset discard it. The [dracut shutdown hook](https://github.com/dracut-ng/dracut-ng/blob/main/modules.d/86shutdown/shutdown.sh) runs only on reboot after old-root teardown. It checks for remaining storage mounts, validates the captured identities and fstab, and mounts only the filesystems it needs in a private namespace. Filesystem builders receive a new loop-backed staging image. The same-partition rewrite opens the original partition exclusively and checks its identity again before replacing its contents.
+
+After verification the worker backs up the original file to `/etc/fstab.fsmorph.bak` and atomically replaces fstab. An existing backup blocks another job. The absence of a pending job says nothing about the result. After reboot, check the mounted device, filesystem type, files and permissions before removing any backup.
+
+A failed job can leave a partially written partition or a converted filesystem with stale fstab. Inspect the shutdown console and use rescue media before retrying. A failed disk-backed rewrite may leave `/.fsmorph-recovery.img` on the operating system's root filesystem. Preserve that image. A RAM image disappears at reboot. Restoring fstab alone cannot restore overwritten data. For a separate copy, the original entry can point back to the intact source. For [direct ext4 conversion](https://btrfs.readthedocs.io/en/latest/btrfs-convert.html), retain the saved image and avoid balancing Btrfs if rollback might be needed.

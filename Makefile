@@ -3,7 +3,7 @@ CFLAGS ?= -O2 -g
 CPPFLAGS += -D_GNU_SOURCE -Isrc
 WARN = -std=c11 -Wall -Wextra -Wformat=2 -Wshadow
 LDLIBS += -lblkid -lmount -luuid
-CORE = src/table.c src/helpers.c src/volumes.c
+CORE = src/table.c src/helpers.c src/volumes.c src/rewrite.c
 MODULES = $(DESTDIR)/usr/lib/dracut/modules.d
 
 fsmorph: src/main.c $(CORE) src/fsmorph.h
@@ -15,6 +15,8 @@ tests/check: tests/check.c $(CORE) src/fsmorph.h
 .PHONY: install test clean
 install: fsmorph
 	install -Dm755 fsmorph "$(DESTDIR)/usr/bin/fsmorph"
+	install -Dm644 fsmorph-import@.service "$(DESTDIR)/usr/lib/systemd/system/fsmorph-import@.service"
+	install -Dm755 dracut/image-module-setup.sh "$(MODULES)/93fsmorphimage/module-setup.sh"
 	install -Dm755 dracut/module-setup.sh "$(MODULES)/91fsmorph/module-setup.sh"
 	install -Dm755 dracut/fsmorph.sh "$(MODULES)/91fsmorph/fsmorph.sh"
 	install -Dm755 dracut/zfs-module-setup.sh "$(MODULES)/92fsmorphzfs/module-setup.sh"

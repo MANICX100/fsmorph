@@ -55,8 +55,24 @@ static bool data_path(const char *s)
     return true;
 }
 
-static int options(char *out, size_t size, char *opts, const char *from, const char *to)
+static bool generated_dataset(const char *spec)
 {
+    const size_t n = strlen(POOL_PREFIX);
+    if (!spec || strncmp(spec, POOL_PREFIX, n) || strlen(spec) != n+41 ||
+        strcmp(spec+n+36, "/data")) return false;
+    char uuid[37];
+    uuid_t id;
+    memcpy(uuid, spec+n, 36);
+    uuid[36] = 0;
+    return !uuid_parse(uuid, id) && !uuid_is_null(id);
+}
+
+static int options(char *out, size_t size, char *opts, const char *from, const char *to,
+                   const char *old, const char *dest)
+{
+    char dependency[SPEC+64];
+    snprintf(dependency, sizeof dependency, "x-systemd.requires=fsmorph-import@%.*s.service",
+             (int)strcspn(old, "/"), old);
     const char *keep = ",defaults,rw,ro,nosuid,nodev,noexec,relatime,noatime,"
                        "strictatime,nodiratime,sync,dirsync,nofail,noauto,";
     out[0] = 0;
@@ -67,7 +83,8 @@ static int options(char *out, size_t size, char *opts, const char *from, const c
             return fail("invalid mount option");
         if (!strcmp(from, "xfs") && (!strcmp(opt, "inode64") || !strcmp(opt, "attr2")))
             continue;
-        if (!strcmp(from, "zfs") && !strcmp(opt, "x-systemd.requires=zfs-import.target"))
+        if (!strcmp(from, "zfs") && (!strcmp(opt, "x-systemd.requires=zfs-import.target") ||
+                                     !strcmp(opt, dependency)))
             continue;
         if (!strstr(keep, token))
             return fail("review unsupported mount options before migrating");
@@ -81,6 +98,11 @@ static int options(char *out, size_t size, char *opts, const char *from, const c
         strcpy(out, "defaults");
     if (!strcmp(to, "zfs")) {
         const char *dep = ",x-systemd.requires=zfs-import.target";
+        if (generated_dataset(dest)) {
+            snprintf(dependency, sizeof dependency, ",x-systemd.requires=fsmorph-import@%.*s.service",
+                     (int)strcspn(dest, "/"), dest);
+            dep = dependency;
+        }
         if (strlen(out) + strlen(dep) >= size)
             return fail("options too long");
         strcat(out, dep);
@@ -154,7 +176,7 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
         return fail("source and destination types must differ");
     if (!spec && strcmp(fields[2], "ext4"))
         return fail("in place only supports ext4 to btrfs. Supply an existing destination");
-    if (options(opts, sizeof opts, fields[3], fields[2], type))
+    if (options(opts, sizeof opts, fields[3], fields[2], type, fields[0], spec))
         return -1;
     strcpy(j->src.spec, fields[0]);
     strcpy(j->src.type, fields[2]);
@@ -178,6 +200,27 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
     if (used + strlen(j->before + prev) >= MAX_TABLE)
         return fail("new fstab too long");
     strcpy(j->after + used, j->before + prev);
+    return 0;
+}
+
+// Keep the same destination identifier through preview, queue validation and creation.
+int prepare_same(struct job *j, const char *point, const char *type, const char *saved)
+{
+    char spec[SPEC];
+    if (!saved) {
+        uuid_t id;
+        char s[37];
+        uuid_generate_random(id);
+        uuid_unparse_lower(id, s);
+        snprintf(spec, sizeof spec, !strcmp(type, "zfs") ? POOL_PREFIX "%s/data" : "UUID=%s", s);
+        saved = spec;
+    }
+    if (prepare(j, point, type, saved)) return -1;
+    if (!strcmp(type, "zfs") && !generated_dataset(saved))
+        return fail("expected a partition-specific ZFS pool name");
+    if (!strcmp(j->src.type, "ext4") && !strcmp(type, "btrfs"))
+        return prepare(j, point, type, NULL);
+    j->inplace = REWRITE;
     return 0;
 }
 

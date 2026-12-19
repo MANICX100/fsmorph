@@ -123,3 +123,8 @@ int fail(const char *fmt, ...)
     fputc('\n', stderr);
     return -1;
 }
+
+bool empty_directory(const char *path)
+{
+    return empty(open(path, O_DIRECTORY | O_NOFOLLOW), false);
+}

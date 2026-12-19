@@ -1,0 +1,238 @@
+#include "fsmorph.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <linux/loop.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/sysinfo.h>
+#include <unistd.h>
+#include <uuid/uuid.h>
+
+#define RAM "/fsmorph-ram"
+#define IMAGE "/.fsmorph-recovery.img"
+#define MIB (1024UL * 1024)
+
+static void pool_name(const struct volume *v, char name[SPEC])
+{
+    snprintf(name, SPEC, "%.*s", (int)strcspn(v->spec, "/"), v->spec);
+}
+
+int import_pool(const char *name)
+{
+    uuid_t id;
+    if (geteuid() || strncmp(name, POOL_PREFIX, strlen(POOL_PREFIX)) ||
+        uuid_parse(name + strlen(POOL_PREFIX), id))
+        return fail("invalid fsmorph pool");
+    char pools[8192];
+    if (capture(pools, "zpool", "list", "-H", "-o", "name")) return -1;
+    char *p = pools;
+    while (p)
+        if (!strcmp(strsep(&p, "\n"), name)) return 0;
+    char path[96];
+    snprintf(path, sizeof path, "/dev/disk/by-partuuid/%.36s", name + strlen(POOL_PREFIX));
+    return run("zpool", "import", "-N", "-d", path, "-o", "cachefile=none", (char *)name);
+}
+
+// Refuse an anonymous ZFS root with files hidden outside the selected dataset.
+static int pool_empty(const char *pool)
+{
+    if (run("mount", "-n", "-t", "zfs", "-o", "zfsutil,ro,nosuid,nodev,noexec",
+            (char *)pool, DST)) return -1;
+    bool empty = empty_directory(DST);
+    if (detach(DST)) return -1;
+    return empty ? 0 : fail("ZFS pool root contains other data");
+}
+
+// LOOP_CONFIGURE atomically binds a fresh, exclusive file to a free loop.
+// Keep the descriptor open until every helper has exited and the pool is exported.
+static int loop_open(int image, char path[SPEC], unsigned int sector)
+{
+    if (access("/dev/loop-control", F_OK) && run("modprobe", "loop")) return -1;
+    int ctl = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
+    if (ctl < 0) return fail("loop driver unavailable: %m");
+    int n = ioctl(ctl, LOOP_CTL_GET_FREE);
+    close(ctl);
+    if (n < 0) return fail("no free loop device: %m");
+    snprintf(path, SPEC, "/dev/loop%d", n);
+    int loop = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    struct loop_config cfg = {.fd = image, .block_size = sector,
+                              .info.lo_flags = LO_FLAGS_AUTOCLEAR};
+    if (loop < 0 || ioctl(loop, LOOP_CONFIGURE, &cfg)) {
+        if (loop >= 0) close(loop);
+        return fail("cannot attach staging image: %m");
+    }
+    return loop;
+}
+
+static int make_target(struct volume *v, char *pool)
+{
+    char *id = v->spec + 5;
+    if (!strcmp(v->type, "ext4"))
+        return run("mkfs.ext4", "-q", "-U", id, v->path);
+    if (!strcmp(v->type, "btrfs"))
+        return run("mkfs.btrfs", "-q", "-U", id, v->path);
+    if (!strcmp(v->type, "xfs")) {
+        char opt[64];
+        snprintf(opt, sizeof opt, "uuid=%.36s", id);
+        return run("mkfs.xfs", "-q", "-m", opt, v->path);
+    }
+    if (strcmp(v->type, "zfs")) return fail("unknown target format");
+    char name[SPEC];
+    pool_name(v, name);
+    if (run("zpool", "create", "-m", "none", "-o", "cachefile=none",
+            "-o", "ashift=12", name, v->path)) return -1;
+    strcpy(pool, name);
+    return run("zfs", "create", "-o", "mountpoint=legacy", "-o", "acltype=posix",
+               "-o", "xattr=sa", v->spec);
+}
+
+static int build_image(const struct job *j, int image)
+{
+    struct volume v = j->dst;
+    char pool[SPEC] = "";
+    if (ftruncate(image, j->src.bytes)) return fail("cannot size image: %m");
+    int loop = loop_open(image, v.path, j->src.sector);
+    if (loop < 0) return -1;
+    int rc = -1;
+    if (!make_target(&v, pool) && !attach(&v, DST, false)) {
+        rc = copy_tree(SRC "/", DST "/");
+        if (detach(DST)) rc = -1;
+    }
+    if (*pool && run("zpool", "export", pool)) rc = -1;
+    if (!rc && (fsync(loop) || check_fs(&v))) rc = -1;
+    if (close(loop) || fsync(image)) rc = -1;
+    return rc;
+}
+
+// Write every byte, including holes, to prevent stale signatures or disclosure
+// of old file contents. Verify again after flushing the partition.
+int transfer_image(int image, int device, uint64_t bytes)
+{
+    struct stat st;
+    if (!bytes || fstat(image, &st) || !S_ISREG(st.st_mode) ||
+        (uint64_t)st.st_size != bytes) return fail("invalid staging image size");
+    unsigned char *buf = malloc(2*MIB);
+    if (!buf) return fail("cannot allocate transfer buffers");
+    int rc = -1;
+    for (int verify = 0; verify < 2; verify++) {
+        for (uint64_t pos = 0; pos < bytes;) {
+            ssize_t n = bytes-pos < MIB ? bytes-pos : MIB;
+            if (pread(image, buf, n, pos) != n) goto done;
+            if (verify) {
+                if (pread(device, buf+MIB, n, pos) != n || memcmp(buf, buf+MIB, n))
+                    goto done;
+            } else if (pwrite(device, buf, n, pos) != n) goto done;
+            pos += n;
+        }
+        if (!verify && (fsync(device) || fstat(device, &st) ||
+            (S_ISBLK(st.st_mode) && ioctl(device, BLKFLSBUF)))) goto done;
+    }
+    rc = 0;
+done:
+    free(buf);
+    if (rc) return fail("partition write or readback failed. Recovery required");
+    return 0;
+}
+
+static int verify_target(const struct job *j)
+{
+    struct volume v = j->dst;
+    strcpy(v.path, j->src.path);
+    v.dev = j->src.dev;
+    v.seq = j->src.seq;
+    v.bytes = j->src.bytes;
+    v.sector = j->src.sector;
+    strcpy(v.partuuid, j->src.partuuid);
+    if (strcmp(v.type, "zfs")) {
+        strcpy(v.uuid, v.spec+5);
+        return check_identity(&v) || check_fs(&v) ? -1 : 0;
+    }
+    char pool[SPEC], path[SPEC];
+    pool_name(&v, pool);
+    if (run("zpool", "import", "-N", "-d", v.path, "-o", "cachefile=none", pool)) return -1;
+    int rc = pool_partition(&v, path) || strcmp(path, v.path) ? -1 : 0;
+    if (run("zpool", "export", pool)) rc = -1;
+    return rc;
+}
+
+static int staging_space(bool *ram, uint64_t *used)
+{
+    struct statvfs fs;
+    struct sysinfo info;
+    if (statvfs(SRC, &fs) || sysinfo(&info)) return fail("cannot estimate staging space");
+    *used = (fs.f_blocks - fs.f_bfree) * (uint64_t)fs.f_frsize;
+    uint64_t budget = (uint64_t)info.freeram * info.mem_unit / 2;
+    *ram = budget > 256*MIB && *used < budget - 256*MIB;
+    if (*ram) {
+        char opt[64];
+        snprintf(opt, sizeof opt, "size=%llu,mode=0700", (unsigned long long)budget);
+        if (mkdir(RAM, 0700)) return fail("cannot create RAM mount point");
+        if (mount("tmpfs", RAM, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, opt)) {
+            rmdir(RAM);
+            return fail("cannot mount staging tmpfs");
+        }
+    }
+    return 0;
+}
+
+int rewrite(const struct job *j)
+{
+    char pool[SPEC] = "";
+    if (!strcmp(j->src.type, "zfs")) {
+        pool_name(&j->src, pool);
+        if (pool_empty(pool)) return -1;
+    }
+    if (attach(&j->src, SRC, true)) return -1;
+    bool ram = false, mounted = false, started = false;
+    uint64_t used = 0;
+    int image = -1, rc = -1;
+    const char *path = NULL;
+    if (simple_tree(&j->src, SRC) && !staging_space(&ram, &used)) {
+        mounted = ram || (!check_identity(&j->root) && !attach(&j->root, ROOT, false));
+        path = ram ? RAM IMAGE : ROOT IMAGE;
+        if (mounted) {
+            struct statvfs space;
+            if (!ram && (statvfs(ROOT, &space) ||
+                (uint64_t)space.f_bavail * space.f_frsize < used + 128*MIB)) {
+                fail("insufficient estimated staging space on root");
+                goto release_source;
+            }
+            printf("Building sparse image in %s\n", ram ? "RAM" : "root filesystem");
+            image = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (image < 0) fail("cannot reserve staging file: %m");
+            else rc = build_image(j, image);
+        }
+    }
+release_source:
+    if (detach(SRC)) rc = -1;
+    if (rc) goto done;
+    if (*pool && (check_identity(&j->src) || run("zpool", "export", pool))) {
+        rc = -1;
+        goto done;
+    }
+    int device = open_source(&j->src);
+    if (device < 0) { rc = -1; goto done; }
+    started = true;
+    rc = transfer_image(image, device, j->src.bytes);
+    if (close(device)) rc = -1;
+    if (!rc) rc = verify_target(j);
+done:
+    if (image >= 0) {
+        close(image);
+        if (!ram && started && rc)
+            fail("recovery image left on root at " IMAGE);
+        else if (unlink(path)) rc = fail("staging cleanup failed: %m");
+    }
+    if (mounted && detach(ram ? RAM : ROOT)) rc = -1;
+    if (ram && rmdir(RAM)) rc = -1;
+    if (rc) return fail("rewrite aborted. Inspect the partition before use");
+    if (root_table(j, true)) return fail("partition rewritten but fstab needs manual inspection");
+    puts("fsmorph: rewrite verified and fstab updated");
+    return 0;
+}

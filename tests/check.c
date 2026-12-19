@@ -41,6 +41,18 @@ static void matrix(void)
                      dst, types[k], k == 1 ? ",x-systemd.requires=zfs-import.target" : "",
                      k == 2 ? 2 : 0);
             assert(!strcmp(j.after, expected));
+            assert(!prepare_same(&j, "/data", types[k], NULL));
+            if (i == 2 && k == 3) {
+                assert(j.inplace == DIRECT && !strcmp(j.dst.spec, A));
+            } else {
+                assert(j.inplace == REWRITE && strcmp(j.dst.spec, src));
+                struct job replay = {0};
+                strcpy(replay.before, j.before);
+                assert(!prepare_same(&replay, "/data", types[k], j.dst.spec));
+                assert(!strcmp(j.after, replay.after));
+                if (k == 1)
+                    assert(strstr(j.after, "x-systemd.requires=fsmorph-import@fsmorph_"));
+            }
         }
     strcpy(j.before, A " /my\\040disk ext4 defaults 1 2");
     assert(!prepare(&j, "/my disk", "btrfs", NULL) && j.inplace);
@@ -65,6 +77,24 @@ static void matrix(void)
     assert(prepare(&j, "/", "zfs", "tank/data"));
 }
 
+// Exercise the destructive transfer only against private anonymous files.
+static void image_test(void)
+{
+    FILE *image = tmpfile(), *disk = tmpfile();
+    assert(image && disk);
+    int in = fileno(image), out = fileno(disk);
+    off_t len = 2097165;
+    assert(pwrite(in, "end", 3, len-3) == 3);
+    assert(pwrite(out, "old", 3, 1048576) == 3);
+    assert(transfer_image(in, out, len+1));
+    char buf[3];
+    assert(pread(out, buf, 3, 1048576) == 3 && !memcmp(buf, "old", 3));
+    assert(!transfer_image(in, out, len));
+    assert(pread(out, buf, 3, 1048576) == 3 && !memcmp(buf, "\0\0\0", 3));
+    assert(pread(out, buf, 3, len-3) == 3 && !memcmp(buf, "end", 3));
+    assert(!fclose(image) && !fclose(disk));
+}
+
 static void fixture(const char *text)
 {
     FILE *f = fopen("fstab", "w");
@@ -80,6 +110,7 @@ int main(void)
     char buf[MAX_TABLE];
     fixture(RECORD);
     int count = descriptors();
+    image_test();
     for (int i = 0; i < 2000; i++) {
         assert(!read_table("fstab", j.before));
         assert(!prepare(&j, "/data", "zfs", "tank/data"));
