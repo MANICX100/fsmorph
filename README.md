@@ -7,7 +7,7 @@
 ![C11](https://img.shields.io/badge/toolchain-C11-blue)
 ![License unspecified](https://img.shields.io/badge/license-unspecified-lightgrey)
 
-**fsmorph** changes the filesystem on a Linux data partition during a reboot. It supports all 12 directions between **XFS, ZFS, ext4 and Btrfs**. Give it the filesystem you want and the partition you use today. It detects the current filesystem, keeps the mount point and updates `/etc/fstab`.
+**fsmorph** changes the filesystem on a Linux data partition during a reboot. It supports **XFS, ZFS, ext4, Btrfs, FAT12, FAT16, FAT32, NTFS, exFAT, HFS+ and APFS**. Give it the filesystem you want and the partition you use today. It detects the current filesystem, keeps the mount point and updates `/etc/fstab`.
 
 > [!CAUTION]
 > **fsmorph is experimental and inherently dangerous.** You're welcome to use it at your own risk. The authors accept no responsibility for lost data, damage to your computer or an unbootable system. Keep an independent, tested backup. An interrupted rewrite can destroy the entire partition.
@@ -15,7 +15,7 @@
 ## Install
 
 ```sh
-git clone --depth=2 --branch v0.2.0 https://github.com/MANICX100/fsmorph.git && make -C fsmorph && doas make -C fsmorph install
+git clone --depth=2 --branch v0.3.0 https://github.com/MANICX100/fsmorph.git && make -C fsmorph && doas make -C fsmorph install
 ```
 
 The build uses a C11 compiler, Make and development headers for libblkid, libmount and libuuid. `sudo` also works in place of `doas`. Reboot jobs need systemd and dracut. [One-time setup and recovery](SETUP.md) covers the filesystem tools and shutdown image.
@@ -38,11 +38,27 @@ doas fsmorph cancel             # Cancel before shutdown
 
 These are independent examples. Only one job can be pending. To try the planner without opening a device, run `./fsmorph plan /data zfs --fstab tests/example.fstab` from the checkout.
 
+## Cluster sizes and compatibility
+
+These examples read only the sample fstab. They never queue a job.
+
+```sh
+./fsmorph plan /data fat32 --cluster-size 64KiB --fstab tests/example.fstab
+./fsmorph plan /data exfat --cluster-size 128K --fstab tests/example.fstab
+./fsmorph plan /data HFS+ --fstab tests/example.fstab
+```
+
+**FAT32 has no 32 GiB cutoff in fsmorph.** A larger partition triggers a compatibility warning when its size is known. For a new `fat12`, `fat16`, `fat32`, `ntfs`, `exfat`, `hfsplus` or `apfs` filesystem, append `--cluster-size SIZE` to a plan, device command or same-partition schedule. Use bytes, K/KiB or M/MiB. Omit it for the formatter default. For HFS+ and APFS the size refers to the allocation block.
+
+Unusual sizes get a warning. A cluster must occupy whole logical sectors and leave space for metadata. The installed formatter and driver determine what can actually be created and mounted. A failed format, different on-disk cluster size or failed verification stops the job before the original partition is overwritten. An existing destination retains its layout.
+
+**Check metadata requirements first.** FAT, exFAT and NTFS targets can lose permissions, ownership, links, timestamps, ACLs and extended attributes. HFS+ transfers and NTFS sources omit ACLs and extended attributes. Linux APFS writes are experimental and risk corruption. Use a single unencrypted volume without snapshots. See [required drivers, helpers and limitations](SETUP.md#additional-filesystems).
+
 ## How it works
 
 **ext4 → Btrfs** uses `btrfs-convert` directly and keeps the filesystem UUID.
 
-**The other 11 routes** keep the partition and replace its contents. fsmorph creates the new filesystem in a sparse image, copies the files and verifies them before overwriting the source. It reads the partition back to check the result. The temporary image uses RAM by default and falls back to free space on the root filesystem when memory is tight. A mostly empty 1 TB partition can need much less than 1 TB of staging space, but the rewrite and readback still cover 1 TB each.
+**Other same-partition routes** replace the contents. fsmorph creates the new filesystem in a sparse image, copies the files and verifies them before overwriting the source. It reads the partition back to check the result. The temporary image uses RAM by default and falls back to free space on the root filesystem when memory is tight. A mostly empty 1 TB partition can need much less than 1 TB of staging space, but the rewrite and readback still cover 1 TB each.
 
 **Separate destination** mode keeps the original data intact. For example, `doas fsmorph schedule /data zfs tank/data --accept-data-loss` queues a copy to an existing empty legacy dataset.
 
@@ -50,7 +66,7 @@ Supported sources are mounted, single-partition data filesystems with a matching
 
 ## Benchmarks
 
-Elapsed seconds for a complete conversion on the same 512 MiB virtual partition, including filesystem checks, verification and the fstab update. Each cell is one run with an 8 MiB random file, hard links, a symlink, a POSIX ACL and a user xattr.
+The table shows version 0.2.0 timings in seconds on a 512 MiB virtual partition, including filesystem checks, verification and the fstab update. Each cell is one run with an 8 MiB random file, hard links, a symlink, a POSIX ACL and a user xattr. See [0.3.0 verification](VERIFY.md) for the additional formats.
 
 | From ↓ / To → | XFS | ZFS | ext4 | Btrfs |
 |---|---:|---:|---:|---:|

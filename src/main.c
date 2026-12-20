@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <linux/magic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,11 +12,13 @@
 
 static const char usage[] =
     "fsmorph " VERSION "  UNSAFE - may cause permanent data loss or boot failure.\n"
-    "  fsmorph TYPE /dev/PARTITION     Stage a same-partition conversion\n"
-    "  fsmorph plan MOUNT TYPE [DEST] [--fstab FILE]\n"
-    "  fsmorph schedule MOUNT TYPE [DEST] --accept-data-loss\n"
+    "  fsmorph TYPE /dev/PARTITION [--cluster-size SIZE]\n"
+    "  fsmorph plan MOUNT TYPE [DEST] [--cluster-size SIZE] [--fstab FILE]\n"
+    "  fsmorph schedule MOUNT TYPE [DEST] [--cluster-size SIZE] --accept-data-loss\n"
     "  fsmorph status | cancel\n"
-    "TYPE is xfs, zfs, ext4 or btrfs. DEST is an existing empty UUID=<uuid>\n"
+    "TYPE is xfs, zfs, ext4, btrfs, fat12, fat16, fat32, ntfs, exfat, hfsplus or apfs.\n"
+    "SIZE is bytes, KiB or MiB for a new FAT, NTFS, exFAT, HFS+ or APFS image.\n"
+    "DEST is an existing empty UUID=<uuid>\n"
     "or legacy pool/dataset for a separate copy. Only ext4 to btrfs uses\n"
     "a direct conversion. Other same-partition routes rewrite the partition.\n"
     "Plans only read fstab. Scheduling queues one dracut reboot shutdown job.\n";
@@ -26,6 +29,9 @@ static void describe(const struct job *j)
            j->inplace == REWRITE ? "FULL REWRITE" : j->inplace ? "IN PLACE" : "Copy and verify",
            j->src.spec, j->src.type,
            j->dst.spec, j->dst.type, j->point);
+    if (j->cluster) printf("Requested cluster size: %" PRIu64 " bytes\n", j->cluster);
+    if (j->inplace == REWRITE && supports_cluster_size(j->dst.type) && strcmp(j->dst.type, "apfs"))
+        puts("Preview UUID only. The verified image's UUID will be used in fstab.");
 }
 
 static bool memory_fs(const char *dir)
@@ -66,7 +72,7 @@ static bool valid_job(const struct job *j)
     int rc = j->inplace == REWRITE ?
              prepare_same(&check, j->point, j->dst.type, j->dst.spec) :
              prepare(&check, j->point, j->dst.type, j->inplace ? NULL : j->dst.spec);
-    return !rc && check.inplace == j->inplace &&
+    return !rc && !geometry(j, false) && check.inplace == j->inplace &&
            !strcmp(check.src.type, j->src.type) && !strcmp(check.src.spec, j->src.spec) &&
            !strcmp(check.dst.spec, j->dst.spec) && !strcmp(check.after, j->after);
 }
@@ -80,7 +86,7 @@ int schedule(struct job *j)
         st.st_nlink != 1 || st.st_uid || (st.st_mode & 0022) ||
         !lstat("/etc/" BACKUP, &st) || errno != ENOENT)
         return fail("need root, trusted fstab without a prior backup and a RAM shutdown directory");
-    if (ready(j) || (!j->src.dev && pin_devices(j))) return -1;
+    if (ready(j) || (!j->src.dev && (pin_devices(j) || geometry(j, true)))) return -1;
     strcpy(j->version, VERSION);
     int marker = open("/run/initramfs/.need_shutdown",
                       O_WRONLY | O_NOFOLLOW | O_CREAT | O_CLOEXEC, 0600);
@@ -175,30 +181,36 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "_import"))
         return import_pool(argv[2]) != 0;
     struct job j = {0};
-    if (argc == 3 && (!strcmp(argv[1], "xfs") || !strcmp(argv[1], "zfs") ||
-                      !strcmp(argv[1], "ext4") || !strcmp(argv[1], "btrfs"))) {
-        if (geteuid()) return fail("run as root to stage a conversion") != 0;
-        return device_plan(&j, argv[1], argv[2]) || interactive(&j, argv[2]);
-    }
     bool plan = argc > 1 && !strcmp(argv[1], "plan");
+    bool scheduled = argc > 1 && !strcmp(argv[1], "schedule");
     const char *file = "/etc/fstab";
-    if (plan && argc >= 6 && !strcmp(argv[argc-2], "--fstab")) {
-        file = argv[argc-1];
-        argc -= 2;
-    } else if (!plan && argc >= 5 && !strcmp(argv[1], "schedule") &&
-               !strcmp(argv[argc-1], "--accept-data-loss")) {
-        argc--;
-    } else if (!plan) {
-        fputs(usage, stderr);
-        return 2;
+    bool accepted = false, custom = false;
+    bool device = !plan && !scheduled;
+    int start = device ? 3 : 4;
+    const char *type = argc >= start ? format_name(argv[device ? 1 : 3]) : NULL;
+    if (!type) goto bad;
+    const char *dest = NULL;
+    if (!device && argc > start && argv[start][0] != '-') dest = argv[start++];
+    for (int i = start; i < argc; i++) {
+        if (plan && !custom && !strcmp(argv[i], "--fstab") && i+1 < argc) {
+            file = argv[++i];
+            custom = true;
+        } else if (scheduled && !accepted && !strcmp(argv[i], "--accept-data-loss")) {
+            accepted = true;
+        } else if (!j.cluster && !strcmp(argv[i], "--cluster-size") && i+1 < argc) {
+            if (cluster_size(argv[++i], &j.cluster)) return 2;
+        } else if (!j.cluster && !strncmp(argv[i], "--cluster-size=", 15)) {
+            if (cluster_size(argv[i]+15, &j.cluster)) return 2;
+        } else goto bad;
     }
-    if (argc < 4 || argc > 5) {
-        fputs(usage, stderr);
-        return 2;
+    if (scheduled && !accepted) goto bad;
+    if (device) {
+        if (geteuid()) return fail("run as root to stage a conversion") != 0;
+        return device_plan(&j, type, argv[2]) || geometry(&j, true) || interactive(&j, argv[2]);
     }
     if (read_table(file, j.before) ||
-        (plan && argc == 4 ? prepare_same(&j, argv[2], argv[3], NULL) :
-         prepare(&j, argv[2], argv[3], argc == 5 ? argv[4] : NULL))) return 1;
+        (!dest && (plan || supports_cluster_size(type)) ? prepare_same(&j, argv[2], type, NULL) :
+         prepare(&j, argv[2], type, dest)) || geometry(&j, plan)) return 1;
     fputs("UNSAFE: permanent data loss or boot failure possible. Verify an independent backup.\n",
           stderr);
     if (plan) {
@@ -210,4 +222,7 @@ int main(int argc, char **argv)
     }
     describe(&j);
     return schedule(&j) != 0;
+bad:
+    fputs(usage, stderr);
+    return 2;
 }

@@ -1,3 +1,54 @@
+# Verification for 0.3.0
+
+The tests used private regular files and isolated virtual machines. The guests received only new virtual disks. No host partitions, boot images or shutdown jobs were used for conversion.
+
+## Coverage
+
+```sh
+FSMORPH_TEST_FAT=1 make -B CFLAGS='-O2 -g -Werror' test
+shellcheck dracut/*.sh tests/*.sh
+FSMORPH_TEST_FAT=1 make -B CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Werror' test
+make -B CFLAGS='-O2 -g -fanalyzer -Werror'
+make -B CFLAGS='-O2 -g -Werror' test
+FSMORPH_TEST_FAT=1 valgrind --leak-check=full --track-fds=yes --error-exitcode=80 ./tests/check
+```
+
+The planner tests cover 110 ordered pairs, including reconstruction of rewrite plans, short volume IDs, Linux mount names, options and invalid sizes. The optional dosfstools test formats a sparse 40 GiB regular file as FAT32 with 64 KiB clusters. It checks the filesystem, reads back the size and rejects mismatched sizes and FAT variants. It does not transfer 40 GiB of data.
+
+GCC, Clang sanitizers, ShellCheck, two identical staged installs and systemd unit verification passed. GCC's analyzer flagged a potential null dereference in the existing ZFS output parser. The preceding output check already implied a newline. An explicit check now makes that dependency clear and the analyzer passes.
+
+The worker stays in C11. [libblkid superblock tags](https://cdn.kernel.org/pub/linux/utils/util-linux/v2.31/libblkid-docs/libblkid-Superblocks-probing.html) provide the FAT version, type and UUID through the existing library. One bounded header read verifies a requested allocation unit without a new library or helper process. Builders and drivers remain external dependencies listed in [setup](SETUP.md#additional-filesystems).
+
+## Virtual disks
+
+QEMU software emulation used three CPUs, 2 GiB RAM, Linux 6.18.69, [apfsprogs b9c4cb4](https://github.com/linux-apfs/apfsprogs/commit/b9c4cb4) and [linux-apfs-rw ddaa3d8](https://github.com/linux-apfs/linux-apfs-rw/commit/ddaa3d8). The guest ran the interactive CLI, confirmed the job, unmounted the guest root and ran the shutdown worker. Service readiness, initramfs module listings and the queue handoff were simulated. Each leg remounted the result with the new fstab type and options, compared the UUID with blkid and verified an 8 MiB random file by SHA-256.
+
+All seven round trips passed on repeated runs. These elapsed seconds are from the final run, with the guests running concurrently. FAT12 used a 64 MiB partition and the others used 512 MiB each. The timings include checks, copying, the full rewrite, readback and fstab replacement. They are unsuitable for ranking filesystems.
+
+| Format | Requested size | From ext4 (s) | Back to ext4 (s) | Higher peak RSS (KiB) |
+|---|---:|---:|---:|---:|
+| FAT12 | 32 KiB | 1.58 | 1.68 | 6,876 |
+| FAT16 | 16 KiB | 8.82 | 5.35 | 6,688 |
+| FAT32 | 64 KiB | 6.17 | 5.64 | 6,768 |
+| NTFS | 64 KiB | 9.27 | 5.73 | 6,676 |
+| exFAT | 128 KiB | 6.21 | 5.54 | 6,844 |
+| HFS+ | 4 KiB | 7.96 | 5.74 | 35,084 |
+| APFS | 4 KiB | 6.26 | 5.65 | 6,712 |
+
+A separate ext4 → FAT32 copy passed in 0.68 s. Both volumes retained the payload. Three failure cases exercised a case collision with equal file contents, an 8 KiB APFS request against a 4 KiB builder and a 1,536-byte FAT12 request rejected by the formatter. Every failed job left the entire virtual source partition byte-identical by SHA-256.
+
+## Resource and performance audit
+
+The review covered the CLI, queue, fstab replacement, helper processes, device probes, mount lifecycle, staging, transfer, boot scripts and service. The existing stress tests compare descriptor counts over 2,000 plans and repeated helper failures, check that children were reaped and exercise failed transfers and backup conflicts. Valgrind reported 6,626 allocations and frees in the expanded test process, zero errors and three inherited descriptors at exit. The 0.2.0 baseline had 6,150 allocations and frees.
+
+The unstripped GCC build grew from 149,672 to 182,984 bytes. The sample ZFS copy plan used 64 allocations totaling 14,944 bytes in both builds. Three peak RSS samples ranged from 3,188 to 3,392 KiB before and 3,284 to 3,512 KiB after. The expanded file suite took 137.7 ± 17.5 ms versus 131.1 ± 21.8 ms for the original suite over 15 runs with the optional FAT test disabled.
+
+Unpinned CLI measurements showed substantial scheduling noise. Two runs of `taskset -c 6 hyperfine -N -w 50 -r 500` in opposite orders measured the sample ZFS copy plan at 454 and 456 µs before and 457 and 453 µs after, roughly 2,200 plans/s for both. Help took 416 and 409 µs before and 426 and 409 µs after. The 64 KiB FAT32 plan averaged 474 µs.
+
+The same guest ran both builds against fresh 512 MiB fixtures. Direct ext4 → Btrfs took 0.55 and 0.55 s before, 0.59 and 0.53 s after. For ext4 → XFS the first comparison took 5.12 and 5.15 s before, 8.58 and 5.43 s after. Reversing the order gave 5.50 and 8.49 s before, 5.53 and 5.38 s after. Both builds showed a slow outlier. Median throughput based on partition size was approximately 96 and 93 MiB/s respectively. These samples cannot resolve small performance differences.
+
+**Audit incomplete.** Physical hardware, a full dracut reboot, power loss, sustained load, external helper allocations, kernel memory, unusual sector sizes, multi-volume Apple layouts and the full legacy ZFS matrix were not exercised in this run. File-level verification cannot validate metadata the target cannot store. No claim of zero regressions across all workloads is made.
+
 # Verification for 0.2.0
 
 **Experimental and unsafe.** The integration tests used fresh virtual disks in isolated QEMU guests. No host disks were attached to the guests. The host did not receive a conversion job or boot changes.

@@ -70,7 +70,7 @@ static int loop_open(int image, char path[SPEC], unsigned int sector)
     return loop;
 }
 
-static int make_target(struct volume *v, char *pool)
+static int make_target(struct volume *v, char *pool, uint64_t cluster)
 {
     char *id = v->spec + 5;
     if (!strcmp(v->type, "ext4"))
@@ -82,7 +82,7 @@ static int make_target(struct volume *v, char *pool)
         snprintf(opt, sizeof opt, "uuid=%.36s", id);
         return run("mkfs.xfs", "-q", "-m", opt, v->path);
     }
-    if (strcmp(v->type, "zfs")) return fail("unknown target format");
+    if (strcmp(v->type, "zfs")) return format_image(v, cluster);
     char name[SPEC];
     pool_name(v, name);
     if (run("zpool", "create", "-m", "none", "-o", "cachefile=none",
@@ -92,20 +92,25 @@ static int make_target(struct volume *v, char *pool)
                "-o", "xattr=sa", v->spec);
 }
 
-static int build_image(const struct job *j, int image)
+static int build_image(struct job *j, int image)
 {
     struct volume v = j->dst;
+    v.sector = j->src.sector;
+    v.bytes = j->src.bytes;
     char pool[SPEC] = "";
     if (ftruncate(image, j->src.bytes)) return fail("cannot size image: %m");
     int loop = loop_open(image, v.path, j->src.sector);
     if (loop < 0) return -1;
     int rc = -1;
-    if (!make_target(&v, pool) && !attach(&v, DST, false)) {
-        rc = copy_tree(SRC "/", DST "/");
+    if (!make_target(&v, pool, j->cluster) &&
+        (!supports_cluster_size(v.type) || !staged_identity(j, v.path)) &&
+        !attach(&v, DST, false)) {
+        rc = copy_files(SRC "/", DST "/", j);
         if (detach(DST)) rc = -1;
     }
     if (*pool && run("zpool", "export", pool)) rc = -1;
-    if (!rc && (fsync(loop) || check_fs(&v))) rc = -1;
+    if (!rc && (fsync(loop) || check_fs(&v) ||
+                (supports_cluster_size(v.type) && staged_identity(j, v.path)))) rc = -1;
     if (close(loop) || fsync(image)) rc = -1;
     return rc;
 }
@@ -181,7 +186,7 @@ static int staging_space(bool *ram, uint64_t *used)
     return 0;
 }
 
-int rewrite(const struct job *j)
+int rewrite(struct job *j)
 {
     char pool[SPEC] = "";
     if (!strcmp(j->src.type, "zfs")) {

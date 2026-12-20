@@ -11,9 +11,9 @@ jobs:
       - name: Install build and test dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends gcc make libc6-dev libmount-dev libblkid-dev uuid-dev rsync shellcheck
+          apt-get install -y --no-install-recommends gcc make libc6-dev libmount-dev libblkid-dev uuid-dev rsync shellcheck dosfstools
       - name: Run file tests
         run: |
           shellcheck dracut/*.sh tests/*.sh
-          make CFLAGS="-O2 -g -Werror" test
+          FSMORPH_TEST_FAT=1 make CFLAGS="-O2 -g -Werror" test
           make install DESTDIR="$(mktemp -d)"

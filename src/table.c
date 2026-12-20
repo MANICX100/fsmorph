@@ -33,9 +33,7 @@ static bool valid_spec(const char *type, const char *spec)
                             "0123456789_./-") == strlen(spec) &&
                spec[0] != '-' && spec[0] != '/' && strchr(spec, '/') &&
                spec[strlen(spec)-1] != '/' && !strstr(spec, "//");
-    uuid_t id;
-    return (!strcmp(type, "ext4") || !strcmp(type, "xfs") || !strcmp(type, "btrfs")) &&
-           !strncmp(spec, "UUID=", 5) && !uuid_parse(spec + 5, id) && !uuid_is_null(id);
+    return !strncmp(spec, "UUID=", 5) && valid_id(type, spec + 5);
 }
 
 static bool data_path(const char *s)
@@ -83,6 +81,7 @@ static int options(char *out, size_t size, char *opts, const char *from, const c
             return fail("invalid mount option");
         if (!strcmp(from, "xfs") && (!strcmp(opt, "inode64") || !strcmp(opt, "attr2")))
             continue;
+        if (!strcmp(from, "apfs") && !strcmp(opt, "readwrite")) continue;
         if (!strcmp(from, "zfs") && (!strcmp(opt, "x-systemd.requires=zfs-import.target") ||
                                      !strcmp(opt, dependency)))
             continue;
@@ -96,6 +95,10 @@ static int options(char *out, size_t size, char *opts, const char *from, const c
     }
     if (!*out)
         strcpy(out, "defaults");
+    if (!strcmp(to, "apfs") && mnt_optstr_get_option(out, "ro", NULL, NULL)) {
+        if (strlen(out) + sizeof ",readwrite" > size) return fail("options too long");
+        strcat(out, ",readwrite");
+    }
     if (!strcmp(to, "zfs")) {
         const char *dep = ",x-systemd.requires=zfs-import.target";
         if (generated_dataset(dest)) {
@@ -117,11 +120,13 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
         return fail("expected an absolute, non-system data mount point");
     if (!spec && strcmp(type, "btrfs"))
         return fail("in place only supports ext4 to btrfs. Supply an existing destination");
-    if (spec && !valid_spec(type, spec))
-        return fail("expected a pool/dataset for zfs or UUID=<uuid> for xfs, ext4 or btrfs");
+    type = format_name(type);
+    if (!type || (spec && !valid_spec(type, spec)))
+        return fail("expected a supported filesystem and matching UUID or ZFS dataset");
     strcpy(j->point, point);
     j->inplace = !spec;
     char copy[MAX_TABLE], opts[1024], *cursor = copy, *fields[6] = {0};
+    const char *from = NULL;
     strcpy(copy, j->before);
     size_t matches = 0;
     while (cursor) {
@@ -152,8 +157,9 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
             return fail("nested mount or destination already in fstab");
         if (!match)
             continue;
-        if (n != 6 || (p && p[strspn(p, " \t")] && p[strspn(p, " \t")] != '#') ||
-            !valid_spec(v[2], v[0]) || strspn(v[4], "0123456789") != strlen(v[4]) ||
+        from = !strcmp(v[2], "vfat") ? "vfat" : format_name(v[2]);
+        if (!from || n != 6 || (p && p[strspn(p, " \t")] && p[strspn(p, " \t")] != '#') ||
+            !valid_spec(from, v[0]) || strspn(v[4], "0123456789") != strlen(v[4]) ||
             strspn(v[5], "0123456789") != strlen(v[5]))
             return fail("need a six-field UUID or legacy ZFS data mount");
         memcpy(fields, v, sizeof fields);
@@ -172,19 +178,19 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
         p += strcspn(p, "\n");
         if (*p) p++;
     }
-    if (!strcmp(fields[2], type))
+    if (!strcmp(from, type))
         return fail("source and destination types must differ");
-    if (!spec && strcmp(fields[2], "ext4"))
+    if (!spec && strcmp(from, "ext4"))
         return fail("in place only supports ext4 to btrfs. Supply an existing destination");
-    if (options(opts, sizeof opts, fields[3], fields[2], type, fields[0], spec))
+    if (options(opts, sizeof opts, fields[3], from, type, fields[0], spec))
         return -1;
     strcpy(j->src.spec, fields[0]);
-    strcpy(j->src.type, fields[2]);
+    strcpy(j->src.type, from);
     strcpy(j->dst.spec, spec ? spec : fields[0]);
     strcpy(j->dst.type, type);
     j->preview = fields[0] - copy;
 
-    const char *replacement[] = { j->dst.spec, fields[1], type, opts, "0",
+    const char *replacement[] = { j->dst.spec, fields[1], mount_type(type), opts, "0",
                                   !strcmp(type, "ext4") ? "2" : "0" };
     size_t prev = 0, used = 0;
     for (int i = 0; i < 6; i++) {
@@ -203,16 +209,24 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
     return 0;
 }
 
-// Keep the same destination identifier through preview, queue validation and creation.
+// Some builders choose the final identifier. Re-render from the original
+// fstab once the staged image has been probed, before touching the source.
 int prepare_same(struct job *j, const char *point, const char *type, const char *saved)
 {
     char spec[SPEC];
+    type = format_name(type);
+    if (!type) return fail("unknown target format");
     if (!saved) {
         uuid_t id;
         char s[37];
         uuid_generate_random(id);
         uuid_unparse_lower(id, s);
-        snprintf(spec, sizeof spec, !strcmp(type, "zfs") ? POOL_PREFIX "%s/data" : "UUID=%s", s);
+        if (is_fat(type) || !strcmp(type, "exfat"))
+            snprintf(spec, sizeof spec, "UUID=%.4s-%.4s", s, s+4);
+        else if (!strcmp(type, "ntfs"))
+            snprintf(spec, sizeof spec, "UUID=%.8s%.4s%.4s", s, s+9, s+14);
+        else
+            snprintf(spec, sizeof spec, !strcmp(type, "zfs") ? POOL_PREFIX "%s/data" : "UUID=%s", s);
         saved = spec;
     }
     if (prepare(j, point, type, saved)) return -1;

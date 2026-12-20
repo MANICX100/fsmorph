@@ -89,11 +89,17 @@ static bool empty(int fd, bool allow_lost)
 
 // XFS exposes internal ACL storage as trusted attributes. Transfer the
 // portable ACL with -A, never the redundant XFS-specific representation.
-#define COPY_ARGS "rsync", "-aHAXSx", "--numeric-ids", "--filter=-x system.*", \
-                  "--filter=-x trusted.SGI_ACL_FILE", "--filter=-x trusted.SGI_ACL_DEFAULT"
+#define COPY_ARGS "rsync", flags, "--numeric-ids", \
+                  limited ? "--modify-window=2" : "--modify-window=0", \
+                  "--filter=-x system.*", "--filter=-x trusted.SGI_ACL_FILE", \
+                  "--filter=-x trusted.SGI_ACL_DEFAULT"
 
-int copy_tree(const char *source, const char *dest)
+int copy_files(const char *source, const char *dest, const struct job *job)
 {
+    bool limited = job && limited_metadata(job->dst.type);
+    bool no_xattrs = job && (!strcmp(job->src.type, "hfsplus") ||
+                             !strcmp(job->dst.type, "hfsplus") || !strcmp(job->src.type, "ntfs"));
+    char *flags = limited ? "-rltDxO" : no_xattrs ? "-aHSx" : "-aHAXSx";
     if (!empty(open(dest, O_DIRECTORY | O_NOFOLLOW), true))
         return fail("destination must be empty");
     if (run(COPY_ARGS, "--", (char *)source, (char *)dest))
@@ -108,7 +114,19 @@ int copy_tree(const char *source, const char *dest)
                 "--checksum", "--itemize-changes", "--", (char *)source, (char *)dest)
         || *changes)
         return fail("copy verification failed. Keeping original fstab");
+    // Two distinct names can resolve to one file on a case-insensitive
+    // destination, even when both checksums agree. Compare names in reverse
+    // against the original directory entries. This is always a dry run.
+    if (job && supports_cluster_size(job->dst.type) &&
+        (capture(changes, "rsync", "--dry-run", "-rlDx", "--delete", "--ignore-existing",
+                 "--itemize-changes", "--", (char *)dest, (char *)source) || *changes))
+        return fail("destination cannot reproduce the original file names");
     return 0;
+}
+
+int copy_tree(const char *source, const char *dest)
+{
+    return copy_files(source, dest, NULL);
 }
 
 int fail(const char *fmt, ...)

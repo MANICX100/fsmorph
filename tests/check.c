@@ -26,19 +26,26 @@ static int descriptors(void)
 
 static void matrix(void)
 {
-    const char *types[] = {"xfs", "zfs", "ext4", "btrfs"};
+    const char *types[] = {"xfs", "zfs", "ext4", "btrfs", "fat12", "fat16", "fat32",
+                           "exfat", "ntfs", "hfsplus", "apfs"};
+    const char *mounts[] = {"xfs", "zfs", "ext4", "btrfs", "vfat", "vfat", "vfat",
+                            "exfat", "ntfs3", "hfsplus", "apfs"};
+    const int count = sizeof types / sizeof types[0];
     struct job j = {0};
-    for (int i = 0; i < 4; i++)
-        for (int k = 0; k < 4; k++) {
+    for (int i = 0; i < count; i++)
+        for (int k = 0; k < count; k++) {
             if (i == k) continue;
-            const char *src = i == 1 ? "old/data" : A;
-            const char *dst = k == 1 ? "tank/data" : B;
+            const char *src = i == 1 ? "old/data" : i >= 4 && i <= 7 ? "UUID=ABCD-1234" :
+                              i == 8 ? "UUID=0123456789ABCDEF" : A;
+            const char *dst = k == 1 ? "tank/data" : k >= 4 && k <= 7 ? "UUID=DEAD-BEEF" :
+                              k == 8 ? "UUID=FEDCBA9876543210" : B;
             snprintf(j.before, MAX_TABLE, "# keep\n%s  /data\t%s nodev,noexec 0 0 # end\n",
-                     src, types[i]);
+                     src, mounts[i]);
             assert(!prepare(&j, "/data", types[k], dst));
             char expected[1024];
             snprintf(expected, sizeof expected, "# keep\n%s  /data\t%s nodev,noexec%s 0 %d # end\n",
-                     dst, types[k], k == 1 ? ",x-systemd.requires=zfs-import.target" : "",
+                     dst, mounts[k], k == 1 ? ",x-systemd.requires=zfs-import.target" :
+                                     k == 10 ? ",readwrite" : "",
                      k == 2 ? 2 : 0);
             assert(!strcmp(j.after, expected));
             assert(!prepare_same(&j, "/data", types[k], NULL));
@@ -77,6 +84,55 @@ static void matrix(void)
     assert(prepare(&j, "/", "zfs", "tank/data"));
 }
 
+static void formats(void)
+{
+    struct job j = {.before = RECORD};
+    assert(!prepare_same(&j, "/data", "FAT32", NULL));
+    j.src.bytes = UINT64_C(40) << 30;
+    j.src.sector = 512;
+    assert(!geometry(&j, true));
+    assert(!cluster_size("64KiB", &j.cluster) && j.cluster == 65536 && !geometry(&j, true));
+    assert(!cluster_size("1536", &j.cluster) && !geometry(&j, true));
+    j.src.sector = 4096;
+    assert(geometry(&j, false));
+    j.cluster = j.src.bytes;
+    assert(geometry(&j, false));
+    assert(!cluster_size("2M", &j.cluster) && j.cluster == 2097152);
+    assert(!prepare(&j, "/data", "exfat", "UUID=BEEF-ABCD") && geometry(&j, false));
+    assert(prepare(&j, "/data", "exfat", "UUID=ABCD-XXXX"));
+    assert(prepare(&j, "/data", "ntfs", "UUID=0123456789ABCDE"));
+    assert(prepare(&j, "/data", "fat16", B));
+    strcpy(j.before, A " /data apfs defaults,readwrite 0 0");
+    assert(!prepare_same(&j, "/data", "HFS+", NULL) && !strstr(j.after, "readwrite"));
+    strcpy(j.before, A " /data hfsplus ro 0 0");
+    assert(!prepare_same(&j, "/data", "apfs", NULL) && !strstr(j.after, "readwrite"));
+    strcpy(j.before, "UUID=ABCD-1234 /data vfat defaults 0 0");
+    assert(!prepare_same(&j, "/data", "ntfs", NULL) && strstr(j.after, " ntfs3 "));
+}
+
+// Exercise the real formatter and probe on a private sparse regular file.
+// The 40 GiB logical size is intentional. Only FAT metadata occupies space.
+static void large_fat(void)
+{
+    struct job j = {.before = RECORD, .cluster = 65536};
+    assert(!prepare_same(&j, "/data", "fat32", NULL));
+    struct volume v = j.dst;
+    strcpy(v.path, "image");
+    v.sector = 512;
+    v.bytes = UINT64_C(40) << 30;
+    int fd = open(v.path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(fd >= 0 && !ftruncate(fd, v.bytes) && !close(fd));
+    assert(!format_image(&v, j.cluster));
+    assert(!staged_identity(&j, v.path) && strstr(j.after, j.dst.spec));
+    assert(!check_fs(&v));
+    j.cluster /= 2;
+    assert(staged_identity(&j, v.path));
+    j.cluster = 0;
+    assert(!prepare_same(&j, "/data", "fat16", NULL));
+    assert(staged_identity(&j, v.path));
+    assert(!unlink(v.path));
+}
+
 // Exercise the destructive transfer only against private anonymous files.
 static void image_test(void)
 {
@@ -110,6 +166,8 @@ int main(void)
     char buf[MAX_TABLE];
     fixture(RECORD);
     int count = descriptors();
+    formats();
+    if (getenv("FSMORPH_TEST_FAT")) large_fat();
     image_test();
     for (int i = 0; i < 2000; i++) {
         assert(!read_table("fstab", j.before));
@@ -146,5 +204,5 @@ int main(void)
                            "dst/link","fstab",BACKUP,NULL};
     for (int i = 0; files[i]; i++) assert(!unlink(files[i]));
     assert(!rmdir("src") && !rmdir("dst") && !chdir("/") && !rmdir(tmp));
-    puts("12 routes, in-place plan, refusal, atomic update, copy and cleanup checks passed");
+    puts("110 routes, cluster sizes, refusal, atomic update, copy and cleanup checks passed");
 }

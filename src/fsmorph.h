@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define VERSION "0.2.0"
+#define VERSION "0.3.0"
 #define MAX_TABLE 65536
 #define SPEC 256
 #define QUEUE "/run/initramfs/fsmorph.job"
@@ -21,12 +21,14 @@ struct volume {
     uint64_t seq, bytes;
     dev_t dev;
     unsigned int sector;
+    uint8_t fat_bits;
 };
 
 struct job {
     char version[16], point[SPEC];
     struct volume root, src, dst;
     uint8_t inplace;
+    uint64_t cluster;
     size_t preview;
     char before[MAX_TABLE], after[MAX_TABLE];
 };
@@ -43,7 +45,7 @@ bool empty_directory(const char *path);
 int device_plan(struct job *job, const char *type, const char *path);
 int prepare_same(struct job *job, const char *point, const char *type, const char *saved);
 int import_pool(const char *name);
-int rewrite(const struct job *job);
+int rewrite(struct job *job);
 int open_source(const struct volume *v);
 int attach(const struct volume *v, char *dir, bool ro);
 int detach(const char *dir);
@@ -54,6 +56,18 @@ int root_table(const struct job *j, bool commit);
 int pool_partition(const struct volume *v, char *path);
 int transfer_image(int image, int device, uint64_t bytes);
 int pin_devices(struct job *job);
-int execute(const struct job *job);
+int execute(struct job *job);
 int schedule(struct job *job);
 int queue_command(const char *cmd);
+
+const char *format_name(const char *type);
+const char *mount_type(const char *type);
+bool is_fat(const char *type);
+bool limited_metadata(const char *type);
+bool supports_cluster_size(const char *type);
+bool valid_id(const char *type, const char *id);
+int cluster_size(const char *arg, uint64_t *size);
+int geometry(const struct job *j, bool warn);
+int format_image(const struct volume *v, uint64_t cluster);
+int staged_identity(struct job *j, const char *path);
+int copy_files(const char *source, const char *dest, const struct job *job);

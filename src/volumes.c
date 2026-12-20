@@ -21,6 +21,63 @@ static bool zfs(const struct volume *v)
     return !strcmp(v->type, "zfs");
 }
 
+static bool matches(const char *expected, const char *detected)
+{
+    return !strcmp(mount_type(expected), mount_type(detected)) ||
+           (!strcmp(expected, "ntfs") && !strcmp(detected, "fuseblk"));
+}
+
+static bool signature(blkid_probe p, const char *expected, const char **uuid)
+{
+    const char *type, *version;
+    if (blkid_probe_has_value(p, "PTTYPE") ||
+        blkid_probe_lookup_value(p, "TYPE", &type, NULL) || !matches(expected, type) ||
+        blkid_probe_lookup_value(p, "UUID", uuid, NULL) || !valid_id(expected, *uuid))
+        return false;
+    return !is_fat(expected) || !strcmp(expected, "vfat") ||
+           (!blkid_probe_lookup_value(p, "VERSION", &version, NULL) && !strcasecmp(version, expected));
+}
+
+// Read the on-disk allocation unit. Older libblkid versions don't expose
+// FSBLOCKSIZE, and for exFAT it can describe sectors instead of clusters.
+static uint64_t allocation_unit(int fd, const char *type)
+{
+    unsigned char boot[1536];
+    if (pread(fd, boot, sizeof boot, 0) != sizeof boot) return 0;
+    if (!strcmp(type, "exfat")) {
+        unsigned shift = boot[108] + boot[109];
+        return shift < 64 ? UINT64_C(1) << shift : 0;
+    }
+    if (!strcmp(type, "apfs") || !strcmp(type, "hfsplus")) {
+        uint32_t n;
+        bool apfs = !strcmp(type, "apfs");
+        memcpy(&n, boot + (apfs ? 36 : 1024+40), sizeof n);
+        return apfs ? le32toh(n) : be32toh(n);
+    }
+    uint64_t sector = boot[11] + 256u * boot[12];
+    if (!strcmp(type, "ntfs") && boot[13] > 128) {
+        unsigned shift = 256 - boot[13];
+        return shift < 32 ? sector << shift : 0;
+    }
+    return sector * boot[13];
+}
+
+int staged_identity(struct job *j, const char *path)
+{
+    blkid_probe p = blkid_new_probe_from_filename(path);
+    const char *uuid;
+    char spec[SPEC], point[SPEC];
+    bool ok = p && !blkid_probe_set_superblocks_flags(p, BLKID_SUBLKS_DEFAULT | BLKID_SUBLKS_VERSION) &&
+              !blkid_probe_enable_partitions(p, 1) && !blkid_do_safeprobe(p) &&
+              signature(p, j->dst.type, &uuid) &&
+              (!j->cluster || allocation_unit(blkid_probe_get_fd(p), j->dst.type) == j->cluster);
+    if (ok) snprintf(spec, sizeof spec, "UUID=%s", uuid);
+    if (p) blkid_free_probe(p);
+    if (!ok) return fail("staged filesystem, UUID or cluster size does not match the request");
+    strcpy(point, j->point);
+    return prepare_same(j, point, j->dst.type, spec);
+}
+
 static int probe(struct volume *v, int fd)
 {
     int rc = -1;
@@ -34,6 +91,7 @@ static int probe(struct volume *v, int fd)
     if (access(part, F_OK) || ioctl(fd, BLKGETDISKSEQ, &v->seq) ||
         ioctl(fd, BLKGETSIZE64, &v->bytes) || ioctl(fd, BLKSSZGET, &v->sector) ||
         blkid_probe_set_device(p, fd, 0, 0) || blkid_probe_enable_partitions(p, 1) ||
+        blkid_probe_set_superblocks_flags(p, BLKID_SUBLKS_DEFAULT | BLKID_SUBLKS_VERSION) ||
         blkid_probe_set_partitions_flags(p, BLKID_PARTS_ENTRY_DETAILS) || blkid_do_safeprobe(p) ||
         blkid_probe_has_value(p, "PTTYPE") ||
         blkid_probe_lookup_value(p, "TYPE", &type, NULL) ||
@@ -53,8 +111,15 @@ static int probe(struct volume *v, int fd)
         rc = 0;
         goto done;
     }
-    if (strlen(uuid) != 36 || strcmp(v->type, type) ||
+    if (!signature(p, v->type, &uuid) ||
         (*v->spec && strcasecmp(v->spec + 5, uuid))) goto done;
+    if (!strcmp(v->type, "vfat")) {
+        const char *version;
+        if (blkid_probe_lookup_value(p, "VERSION", &version, NULL)) goto done;
+        v->fat_bits = !strcmp(version, "FAT12") ? 12 : !strcmp(version, "FAT16") ? 16 :
+                      !strcmp(version, "FAT32") ? 32 : 0;
+        if (!v->fat_bits) goto done;
+    }
     if (!strcmp(type, "btrfs")) {
         // num_devices in the primary on-disk Btrfs superblock.
         uint64_t devices;
@@ -80,7 +145,7 @@ static int identify(struct volume *v, bool exclusive)
 static bool same_volume(const struct volume *a, const struct volume *b)
 {
     return a->dev == b->dev && a->seq == b->seq && a->bytes == b->bytes &&
-           a->sector == b->sector && !strcmp(a->partuuid, b->partuuid) &&
+           a->sector == b->sector && a->fat_bits == b->fat_bits && !strcmp(a->partuuid, b->partuuid) &&
            !strcmp(a->uuid, b->uuid) && !strcmp(a->pool_id, b->pool_id);
 }
 
@@ -111,8 +176,9 @@ int pool_partition(const struct volume *v, char *path)
         capture(devices, "zpool", "list", "-H", "-v", "-P", "-L", "-o", "name", pool))
         return fail("ZFS rewrite requires one unencrypted dataset and no snapshots or other volumes");
     char *line = strchr(devices, '\n');
-    if (!line || strncmp(line, "\n\t/dev/", 7) || !strstr(line, "\tONLINE\n") ||
-        strchr(line + 1, '\n')[1] || sscanf(line+2, "%255s", path) != 1)
+    char *end = line ? strchr(line + 1, '\n') : NULL;
+    if (!end || end[1] || strncmp(line, "\n\t/dev/", 7) ||
+        !strstr(line, "\tONLINE\n") || sscanf(line+2, "%255s", path) != 1)
         return fail("need exactly one online ZFS partition");
     return 0;
 }
@@ -182,11 +248,18 @@ int pin_devices(struct job *j)
         (strcmp(mnt_fs_get_fstype(root), "ext4") && strcmp(mnt_fs_get_fstype(root), "xfs")) ||
         !realpath(mnt_fs_get_source(root), path) || strlen(path) >= SPEC ||
         strcmp(mnt_fs_get_root(root), "/") || strcmp(mnt_fs_get_root(src), "/") ||
-        strcmp(mnt_fs_get_fstype(src), j->src.type)) goto done;
+        !matches(j->src.type, mnt_fs_get_fstype(src))) goto done;
     strcpy(j->root.type, mnt_fs_get_fstype(root));
     strcpy(j->root.path, path);
     if (identify(&j->root, false) || j->root.dev != mnt_fs_get_devno(root) ||
         pin(&j->src, false)) goto done;
+    if (j->src.fat_bits && is_fat(j->dst.type) && j->src.fat_bits == atoi(j->dst.type+3)) {
+        fail("source and destination FAT variants must differ");
+        goto done;
+    }
+    if (!strcmp(j->src.type, "apfs") &&
+        (!mnt_fs_get_option(src, "snap", NULL, NULL) || !mnt_fs_get_option(src, "tier2", NULL, NULL)))
+        goto done;
     if (zfs(&j->src)) {
         if (strcmp(mnt_fs_get_source(src), j->src.spec)) goto done;
         if (j->inplace == REWRITE && (pool_partition(&j->src, j->src.path) ||
@@ -231,6 +304,17 @@ int check_fs(const struct volume *v)
     if (!strcmp(v->type, "xfs")) return run("xfs_repair", "-n", path);
     if (!strcmp(v->type, "ext4")) return run("e2fsck", "-fn", path);
     if (!strcmp(v->type, "btrfs")) return run("btrfs", "check", "--readonly", path);
+    if (is_fat(v->type)) return run("fsck.fat", "-n", path);
+    if (!strcmp(v->type, "exfat")) return run("fsck.exfat", "-n", path);
+    if (!strcmp(v->type, "ntfs")) return run("ntfsfix", "-n", path);
+    if (!strcmp(v->type, "hfsplus")) return run("fsck.hfsplus", "-fn", path);
+    if (!strcmp(v->type, "apfs")) {
+        char volumes[512];
+        if (capture(volumes, "apfs-label", path) || strncmp(volumes, "0\t", 2) ||
+            strcspn(volumes, "\n")+1 != strlen(volumes))
+            return fail("APFS needs a single volume at index zero");
+        return run("apfsck", path);
+    }
     return 0;
 }
 
@@ -246,7 +330,8 @@ int attach(const struct volume *v, char *dir, bool ro)
         if (!strcmp(v->type, "xfs")) opts = "norecovery";
         if (!strcmp(v->type, "btrfs")) opts = "nologreplay";
     }
-    if (mount(v->path, dir, v->type, flags, opts))
+    if (!ro && !strcmp(v->type, "apfs")) opts = "readwrite";
+    if (mount(v->path, dir, mount_type(v->type), flags, opts))
         return fail("mount %s: %m", v->path);
     return 0;
 }
@@ -293,14 +378,14 @@ static int migrate(const struct job *j)
     int rc = -1;
     if (simple_tree(&j->src, SRC) && !attach(&j->dst, DST, false)) {
         if (simple_tree(&j->dst, DST))
-            rc = copy_tree(SRC "/", DST "/");
+            rc = copy_files(SRC "/", DST "/", j);
         if (detach(DST)) rc = -1;
     }
     if (detach(SRC)) rc = -1;
     return rc;
 }
 
-static int convert(const struct job *j)
+static int convert(struct job *j)
 {
     if (offline() || root_table(j, false) || check_identity(&j->src) ||
         (!j->inplace && check_identity(&j->dst)) || check_fs(&j->src))
@@ -321,7 +406,7 @@ static int convert(const struct job *j)
     return 0;
 }
 
-int execute(const struct job *j)
+int execute(struct job *j)
 {
     if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL))
         return fail("cannot isolate shutdown worker: %m");
@@ -369,7 +454,7 @@ int device_plan(struct job *j, const char *type, const char *path)
     int next;
     while (!(next = mnt_table_next_fs(t, it, &fs))) {
         const char *src = mnt_fs_get_source(fs);
-        if (!src || strcmp(detected, mnt_fs_get_fstype(fs))) continue;
+        if (!src || !matches(detected, mnt_fs_get_fstype(fs))) continue;
         if (pool) {
             if (strcspn(src, "/") != strlen(pool) || strncmp(src, pool, strlen(pool))) continue;
         } else {
@@ -390,7 +475,7 @@ int device_plan(struct job *j, const char *type, const char *path)
     }
     if (next != 1 || !point || read_table("/etc/fstab", j->before) ||
         prepare_same(j, point, type, !strcmp(type, "zfs") ? target : NULL) ||
-        strcmp(j->src.type, detected) ||
+        !matches(j->src.type, detected) ||
         pin_devices(j) || j->src.dev != st.st_rdev ||
         (partid && strcmp(partid, j->src.partuuid))) goto done;
     rc = 0;
