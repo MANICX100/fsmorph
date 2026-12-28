@@ -77,7 +77,7 @@ static int loop_open(int image, char path[SPEC], unsigned int sector)
     return loop;
 }
 
-int make_target(struct volume *v, char *pool, uint64_t cluster)
+int make_target(struct volume *v, char *pool, uint64_t cluster, bool boot)
 {
     char *id = v->spec + 5;
     if (is_ext(v->type)) {
@@ -97,8 +97,11 @@ int make_target(struct volume *v, char *pool, uint64_t cluster)
     if (strcmp(v->type, "zfs")) return format_image(v, cluster);
     char name[SPEC];
     pool_name(v, name);
-    if (run("zpool", "create", "-m", "none", "-o", "cachefile=none",
-            "-o", "ashift=12", name, v->path)) return -1;
+    // GRUB reads only pools limited to the features it knows.
+    if (boot ? run("zpool", "create", "-m", "none", "-o", "cachefile=none", "-o",
+                   "compatibility=grub2", "-o", "ashift=12", name, v->path) :
+               run("zpool", "create", "-m", "none", "-o", "cachefile=none",
+                   "-o", "ashift=12", name, v->path)) return -1;
     strcpy(pool, name);
     return run("zfs", "create", "-o", "mountpoint=legacy", "-o", "acltype=posix",
                "-o", "xattr=sa", v->spec);
@@ -121,13 +124,13 @@ static int build_image(struct job *j, int image)
         close(loop);
         return fail("cannot hide the source device: %m");
     }
-    bool made = !make_target(&v, pool, j->cluster);
+    bool made = !make_target(&v, pool, j->cluster, j->sysroot);
     if (hide && detach(j->src.path)) made = false;
     if (made &&
         (!supports_cluster_size(v.type) || !staged_identity(j, v.path)) &&
         !attach(&v, DST, false)) {
         rc = copy_files(SRC "/", DST "/", j);
-        if (!rc && j->sysroot) rc = commit_table(DST "/etc", j);
+        if (!rc && j->sysroot) rc = commit_table(DST "/etc", j) || boot_entries(DST, j) ? -1 : 0;
         if (detach(DST)) rc = -1;
     }
     if (*pool && run("zpool", "export", pool)) rc = -1;
@@ -140,7 +143,7 @@ static int build_image(struct job *j, int image)
     loop = loop_open(image, v.path, j->src.sector);
     if (loop < 0) return -1;
     if (check_fs(&v) || (supports_cluster_size(v.type) && staged_identity(j, v.path)) ||
-        (j->grub && grub_reads(v.path, SRC))) rc = -1;
+        (j->grub && grub_reads(v.path, SRC, j))) rc = -1;
     if (close(loop) || fsync(image)) rc = -1;
     return rc;
 }

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Refresh the ZFS boot menu after a kernel is added or removed. A system that
+# does not start from ZFS through fsmorph is left alone.
+[ -x /usr/bin/fsmorph ] && /usr/bin/fsmorph _boot
+exit 0

@@ -19,6 +19,7 @@ install: fsmorph
 	install -Dm755 dracut/image-module-setup.sh "$(MODULES)/93fsmorphimage/module-setup.sh"
 	install -Dm755 dracut/module-setup.sh "$(MODULES)/91fsmorph/module-setup.sh"
 	install -Dm755 dracut/fsmorph.sh "$(MODULES)/91fsmorph/fsmorph.sh"
+	install -Dm755 99-fsmorph.install "$(DESTDIR)/usr/lib/kernel/install.d/99-fsmorph.install"
 	install -Dm755 dracut/zfs-module-setup.sh "$(MODULES)/92fsmorphzfs/module-setup.sh"
 
 test: fsmorph tests/check

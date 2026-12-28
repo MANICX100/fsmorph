@@ -191,11 +191,18 @@ int copy_tree(const char *source, const char *dest)
     return copy_files(source, dest, NULL);
 }
 
+char *first_failure;
+
 int fail(const char *fmt, ...)
 {
     int saved = errno;
     va_list ap;
     va_start(ap, fmt);
+    if (first_failure) {
+        if (!*first_failure) vsnprintf(first_failure, 2*SPEC, fmt, ap);
+        va_end(ap);
+        return -1;
+    }
     fputs("fsmorph: ", stderr);
     errno = saved;
     vfprintf(stderr, fmt, ap);

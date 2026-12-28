@@ -87,6 +87,41 @@ static void matrix(void)
     assert(prepare(&j, "/", "zfs", "tank/data"));
 }
 
+// The menu must reach the old system when the pool is absent. Converting back
+// must point the copied entries at the new filesystem and nothing else.
+static void boot_files(void)
+{
+    char text[4096] = "", names[2][SPEC] = {"7.2.0", "6.18.1"};
+    const char *id = &B[5];
+    FILE *f = fmemopen(text, sizeof text, "w");
+    assert(f && !boot_menu(f, id, "fsmorph_x/data", " 'quiet'", names, 2, "/boot/grub2") && !fclose(f));
+    char *pool = strstr(text, "if search --no-floppy --label --set=root fsmorph_x; then\n");
+    char *first = strstr(text, "linux /data@/boot/vmlinuz-7.2.0 root=zfs:fsmorph_x/data ro 'quiet'\n");
+    char *second = strstr(text, "initrd /data@/boot/initramfs-6.18.1.img\n");
+    char *old = strstr(text, "else\n  search --no-floppy --fs-uuid --set=root ");
+    assert(pool && first > pool && second > first && old > second && strstr(old, id));
+    assert(strstr(old, "configfile $prefix/grub.cfg\nfi\n"));
+    f = fmemopen(text, sizeof text, "w");
+    assert(f && !boot_menu(f, id, NULL, "", names, 0, "/boot/grub") && !fclose(f));
+    assert(!strstr(text, "zfs") && !strstr(text, "\nif ") && !strstr(text, "fi\n"));
+    f = fmemopen(text, sizeof text, "w");
+    assert(f && boot_menu(f, id, "fsmorph_x/data", "", names, 0, "/boot/grub2") && !fclose(f));
+
+    assert(!mkdir("copy", 0700) && !mkdir("copy/boot", 0700) && !mkdir("copy/boot/loader", 0700) &&
+           !mkdir("copy/boot/loader/entries", 0700));
+    const char *entry = "copy/boot/loader/entries/a.conf";
+    f = fopen(entry, "w");
+    assert(f && fputs("title A\noptions root=zfs:fsmorph_x/data ro root=zfs:other/data\n", f) >= 0 && !fclose(f));
+    struct job back = {.src = {.type = "zfs", .spec = "fsmorph_x/data"}, .dst = {.type = "xfs", .spec = B}};
+    assert(!boot_entries("copy", &back));
+    f = fopen(entry, "r");
+    size_t n = f ? fread(text, 1, sizeof text-1, f) : 0;
+    text[n] = 0;
+    assert(f && !fclose(f) && !strcmp(text, "title A\noptions root=" B " ro root=zfs:other/data\n"));
+    assert(!unlink(entry) && !rmdir("copy/boot/loader/entries") && !rmdir("copy/boot/loader") &&
+           !rmdir("copy/boot") && !rmdir("copy"));
+}
+
 static void partitions(void)
 {
     const char *sources[] = {"LABEL=my\\040disk", "PARTUUID=1234abcd-05", "PARTLABEL=data",
@@ -112,6 +147,12 @@ static void partitions(void)
     strcpy(sys.before, B " / xfs defaults 0 0\n");
     assert(!prepare_same(&sys, "/", "ext4", B) && !strcmp(sys.after, B " / ext4 defaults 0 1\n"));
     assert(prepare_same(&sys, "/boot", "ext4", B));
+    // The initramfs imports a system pool, so fstab names no import service.
+    assert(!prepare_same(&sys, "/", "zfs", "fsmorph_1234abcd-05/data"));
+    assert(!strcmp(sys.after, "fsmorph_1234abcd-05/data / zfs defaults 0 0\n"));
+    strcpy(sys.before, sys.after);
+    assert(!prepare_same(&sys, "/", "ext3", B) && !strcmp(sys.after, B " / ext3 defaults 0 1\n"));
+    boot_files();
     // Destinations still need an unambiguous filesystem UUID.
     assert(prepare(&j, "/data", "xfs", "LABEL=data") && prepare(&j, "/data", "xfs", "/dev/sdz6"));
     assert(!prepare_same(&j, "/data", "zfs", "fsmorph_1234abcd-05/data"));

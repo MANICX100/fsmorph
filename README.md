@@ -15,7 +15,7 @@
 ## Install
 
 ```sh
-git clone --depth=2 --branch v0.6.0 https://github.com/MANICX100/fsmorph.git && make -C fsmorph && doas make -C fsmorph install
+git clone --depth=2 --branch v0.7.0 https://github.com/MANICX100/fsmorph.git && make -C fsmorph && doas make -C fsmorph install
 ```
 
 The build uses a C11 compiler, Make and development headers for libblkid, libmount and libuuid. `sudo` also works in place of `doas`. Reboot jobs need systemd and dracut. [One-time setup and recovery](SETUP.md) covers the filesystem tools and shutdown image.
@@ -65,19 +65,26 @@ Partitions of 8 MiB or less, such as the ZFS reserved area, don't count as usabl
 
 ### System partition
 
-The partition mounted at `/` can be converted between **ext4, XFS and Btrfs**. It keeps its UUID, so the bootloader entries and `root=UUID=` stay valid.
+The partition mounted at `/` can be converted between **ext2, ext3, ext4, XFS, Btrfs, F2FS and ZFS**. Start by asking what this computer can boot from. The check changes nothing.
 
 ```sh
-doas fsmorph ext4 /dev/nvme0n1p2
-doas fsmorph ext4 /dev/nvme0n1p2 --workspace /home    # Build the copy on another partition
+doas fsmorph check                                    # Every type, or name one: fsmorph check zfs
+doas fsmorph f2fs /dev/nvme0n1p2 --workspace /home    # Build the copy on another partition
 ```
+
+If something is missing, fsmorph lists what it would do and waits for you to type `CONFIGURE`. It can install packages with dnf, rebuild initramfs images and, for ZFS, add a second GRUB as its own EFI boot entry. **Your existing boot entry and GRUB files are never edited.** The new entry also starts the current system, so cancelling after setup is safe.
 
 > [!WARNING]
 > **If the overwrite is interrupted, the computer will not boot.** The new copy is built in memory unless `--workspace` names a mounted ext4 or XFS partition with enough free space. Prefer a workspace: it keeps a recovery image if power fails. A copy held in memory is lost with the power.
 
-fsmorph refuses to queue the job unless every installed kernel's initramfs can mount the new filesystem, the kernel command line fits it and, when `/boot` is on the system partition, the installed EFI GRUB can read it. If an initramfs needs rebuilding, it prints the dracut command. Before overwriting anything, GRUB's own reader checks the boot files in the new copy. [Requirements and recovery](SETUP.md#system-partition).
+| Target | Needs |
+|---|---|
+| ext2, ext3, ext4, XFS, Btrfs, F2FS | A driver in every installed kernel, and in GRUB when `/boot` is on the system partition |
+| ZFS | OpenZFS for the running kernel, 64-bit x86 EFI, Secure Boot off, `/boot` on the system partition |
 
-The EFI partition, a separate `/boot` partition, BIOS GRUB with `/boot` on the system partition, and ZFS or F2FS system partitions are not supported.
+**With ZFS, kernel updates need care.** OpenZFS is separate from the kernel and can lag behind new versions. The ZFS boot menu lists only kernels that have a ZFS module and is refreshed when kernels are installed or removed. Keep at least one such kernel installed.
+
+FAT, exFAT, NTFS, HFS+ and APFS cannot hold a Linux system. EFI partitions, separate `/boot` partitions, Btrfs subvolumes and BIOS GRUB with `/boot` on the system partition are not supported. [Requirements and recovery](SETUP.md#system-partition).
 
 ## Cluster sizes and compatibility
 

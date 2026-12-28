@@ -44,17 +44,23 @@ The NTFS check is limited. Resolve dirty or hibernated volumes in Windows first.
 
 ## System partition
 
-Converting `/` between ext4, XFS and Btrfs needs more preparation than a data partition.
+Converting `/` needs more preparation than a data partition. `fsmorph check` reports it, and `CONFIGURE` performs it.
 
-- **Initramfs.** Every installed kernel needs an initramfs with the new filesystem's driver and no recorded setting that conflicts with it. The running kernel's image also needs the fsmorph modules and, with `/boot` on the system partition, `grub2-fstest` (Fedora package `grub2-tools-extra`). If a check fails, fsmorph prints the command to run. **It replaces that kernel's boot image**, so keep another way to boot.
-- **Kernel command line.** `root=` must identify the partition by UUID, PARTUUID or device path. `rootflags=` and a conflicting `rootfstype=` are refused.
-- **Bootloader.** With `/boot` on the system partition, every EFI GRUB image found under `/boot/efi` or `/efi` must include the new filesystem's driver.
+- **Initramfs.** Every installed kernel needs an initramfs with the new filesystem's driver and no recorded setting that conflicts with it. The running kernel's image also needs the fsmorph modules. Setup rebuilds the images that fall short. **It replaces those boot images**, so keep another way to boot.
+- **Kernel command line.** Except for ZFS targets, `root=` must identify the partition by UUID, PARTUUID or device path. `rootflags=` and a conflicting `rootfstype=` are refused.
+- **Bootloader.** With `/boot` on the system partition, GRUB must read the new filesystem. Fedora's image reads ext2, ext3, ext4, XFS, Btrfs and F2FS. Before the overwrite, GRUB's own reader checks every boot file in the new copy.
+- **ZFS.** Install OpenZFS and its dracut module first, following the [OpenZFS instructions](https://openzfs.github.io/openzfs-docs/Getting%20Started/). fsmorph does not add package repositories. Check that your kernel is within the range the release supports.
+
+For ZFS, setup writes `EFI/fsmorph/grubx64.efi` and `EFI/fsmorph/grub.cfg` to the EFI partition and registers the boot entry `fsmorph` ahead of the others. It needs 16 MiB free there. The pool is limited to the features GRUB reads, so **never run `zpool upgrade` on it**. Snapshots and extra datasets are fine for daily use, but have to be removed before converting back.
+
+The entry stays useful after converting back, because it hands over to the regular menu. To remove it while the system is not on ZFS, find its number with `efibootmgr`, run `doas efibootmgr -b NUMBER -B` and delete `EFI/fsmorph`.
+
 - **Workspace.** `--workspace MOUNT` takes another mounted ext4 or XFS partition. Without it the copy must fit in memory.
 
 If the overwrite is interrupted and you used a workspace, boot rescue media, mount the workspace and write the image back. Check both names first, because this replaces the whole partition:
 
 ```sh
-doas e2fsck -fn /mnt/work/.fsmorph-recovery.img    # xfs_repair -n or btrfs check --readonly for the others
+doas e2fsck -fn /mnt/work/.fsmorph-recovery.img    # Use the matching checker. Skip this for ZFS
 doas dd if=/mnt/work/.fsmorph-recovery.img of=/dev/SYSTEM_PARTITION bs=4M conv=fsync status=progress
 ```
 
@@ -62,7 +68,7 @@ If writing fails, the worker retries. While the only copy of a system is in memo
 
 ## Storage layouts
 
-- For data conversions the operating system lives on a separate plain XFS or ext4 partition. A data partition or disk must be mounted once. The `plan` and `schedule` commands also need a single six-field fstab entry, which can use `UUID=`, `LABEL=`, `PARTUUID=`, `PARTLABEL=`, a `/dev` path or a legacy ZFS dataset name. A rewrite replaces it with the new `UUID=`. Unsupported options, nested mounts and duplicate source records stop the plan.
+- For data conversions the operating system lives on a separate partition of any system type above. A data partition or disk must be mounted once. The `plan` and `schedule` commands also need a single six-field fstab entry, which can use `UUID=`, `LABEL=`, `PARTUUID=`, `PARTLABEL=`, a `/dev` path or a legacy ZFS dataset name. A rewrite replaces it with the new `UUID=`. Unsupported options, nested mounts and duplicate source records stop the plan.
 - A ZFS source needs one online partition, an empty pool root with `mountpoint=none` and one unencrypted dataset with `mountpoint=legacy`, POSIX ACLs and xattrs. The pool must stay imported until the shutdown worker runs. The worker checks the pool and exports it before writing. No forced import is used.
 - The partition table on disk must match the one the kernel is using. Mapped devices such as LVM, RAID, LUKS and loop devices are unsupported.
 - F2FS filesystems that span several devices are refused.

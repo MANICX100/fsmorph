@@ -16,14 +16,16 @@ static const char usage[] =
     "  fsmorph TYPE PARTITION|DISK [--cluster-size SIZE] [--workspace MOUNT]\n"
     "  fsmorph plan MOUNT TYPE [DEST] [--cluster-size SIZE] [--fstab FILE]\n"
     "  fsmorph schedule MOUNT TYPE [DEST] [--cluster-size SIZE] --accept-data-loss\n"
+    "  fsmorph check [TYPE] [--workspace MOUNT]\n"
     "  fsmorph status | cancel\n"
     "PARTITION is a /dev path, UUID=, LABEL=, PARTUUID= or PARTLABEL=.\n"
     "DISK with a mounted filesystem or a single partition is converted on reboot.\n"
     "DISK without partitions or data is formatted at once.\n"
     "TYPE is xfs, zfs, ext2, ext3, ext4, btrfs, f2fs, fat12, fat16, fat32, ntfs, exfat,\n"
     "hfsplus or apfs.\n"
-    "The system partition converts between ext4, xfs and btrfs. MOUNT is another ext4\n"
-    "or xfs partition that holds the copy when memory is too small.\n"
+    "The system partition converts between ext2, ext3, ext4, xfs, btrfs, f2fs and zfs.\n"
+    "check reports which of them this computer could start from and changes nothing.\n"
+    "MOUNT is another ext4 or xfs partition that holds the copy when memory is too small.\n"
     "SIZE is bytes, KiB or MiB for a new FAT, NTFS, exFAT, HFS+ or APFS image.\n"
     "DEST is an existing empty UUID=<uuid>\n"
     "or legacy pool/dataset for a separate copy. Only ext2, ext3 or\n"
@@ -53,7 +55,7 @@ static int ready(const struct job *j)
     if (run("systemctl", "is-active", "--quiet", "dracut-shutdown.service") ||
         capture(modules, "lsinitrd", "-m") || !strstr(modules, "\nfsmorph\n") ||
         (j->inplace == REWRITE && !strstr(modules, "\nfsmorphimage\n")) ||
-        ((!strcmp(j->src.type, "zfs") || !strcmp(j->dst.type, "zfs")) &&
+        ((!strcmp(j->src.type, "zfs") || !strcmp(j->dst.type, "zfs") || !strcmp(j->root.type, "zfs")) &&
          !strstr(modules, "\nfsmorphzfs\n")))
         return fail("required dracut shutdown modules or service unavailable");
     return 0;
@@ -74,7 +76,7 @@ static bool valid_job(const struct job *j)
     if (!memchr(j->point, 0, SPEC) || !memchr(j->before, 0, MAX_TABLE) ||
         !memchr(j->after, 0, MAX_TABLE) || j->inplace > REWRITE || j->unlisted > 1 ||
         j->sysroot > 1 || j->grub > 1 ||
-        (!(j->sysroot && !*j->root.type) && strcmp(j->root.type, "ext4") && strcmp(j->root.type, "xfs")))
+        (!(j->sysroot && !*j->root.type) && !system_type(j->root.type)))
         return false;
     struct job check = {.sysroot = j->sysroot};
     strcpy(check.before, j->before);
@@ -138,6 +140,18 @@ static int interactive(struct job *j)
     puts("Use at your own risk. The authors accept no responsibility for data loss\n"
          "or damage to your computer. Verify your backup first.");
     char answer[64];
+    if (boot_pending()) {
+        printf("This computer cannot start from %s yet. Setup would do the following now.\n", j->dst.type);
+        boot_describe(j->dst.type);
+        printf("Type CONFIGURE to set this up, or press Enter to cancel: ");
+        fflush(stdout);
+        if (!fgets(answer, sizeof answer, stdin) || strcmp(answer, "CONFIGURE\n")) {
+            puts("Cancelled. Nothing changed.");
+            return 0;
+        }
+        if (boot_setup(j)) return -1;
+        puts("Setup finished and checked.");
+    }
     printf("Type CONVERT to queue %s, or press Enter to cancel: ", path);
     fflush(stdout);
     if (!fgets(answer, sizeof answer, stdin) || strcmp(answer, "CONVERT\n")) {
@@ -179,7 +193,7 @@ static int format_disk(struct job *j, const char *type, const char *name)
     uuid_unparse_lower(uuid, id);
     snprintf(v.spec, sizeof v.spec, zfs ? POOL_PREFIX "%s/data" : "UUID=%s", id);
     if (blank_disk(&v, name, true)) return -1;
-    if (make_target(&v, pool, j->cluster)) {
+    if (make_target(&v, pool, j->cluster, false)) {
         if (*pool) run("zpool", "export", pool);
         return -1;
     }
@@ -195,6 +209,35 @@ static int format_disk(struct job *j, const char *type, const char *name)
            type, v.path, spec, mount_type(type), !strcmp(type, "apfs") ? ",readwrite" : "",
            is_ext(type) ? 2 : 0);
     return 0;
+}
+
+// Report which filesystems the system partition could use, without changes.
+static int check_system(const char *only, const char *workspace)
+{
+    static const char *const types[] = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs", NULL};
+    char device[SPEC], current[SPEC], reason[2*SPEC];
+    if (geteuid()) return fail("check needs root to read boot images");
+    if (system_device(device, current)) return -1;
+    printf("System partition %s uses %s\n", device, current);
+    int rc = -1;
+    for (int i = 0; types[i]; i++) {
+        if ((only && strcmp(only, types[i])) || !strcmp(types[i], current)) continue;
+        struct job *j = calloc(1, sizeof *j);
+        if (!j) return -1;
+        strcpy(j->root.spec, workspace);
+        *reason = 0;
+        first_failure = reason;
+        int bad = device_plan(j, types[i], device);
+        first_failure = NULL;
+        free(j);
+        if (bad) printf("%-6s no. %s\n", types[i], *reason ? reason : "The layout is not supported");
+        else {
+            printf("%-6s %s\n", types[i], boot_pending() ? "yes, after setup that fsmorph can do" : "yes, ready");
+            boot_describe(types[i]);
+            rc = 0;
+        }
+    }
+    return rc;
 }
 
 int queue_command(const char *cmd)
@@ -247,6 +290,18 @@ int main(int argc, char **argv)
         return queue_command(argv[1]) != 0;
     if (argc == 3 && !strcmp(argv[1], "_import"))
         return import_pool(argv[2]) != 0;
+    if (argc == 2 && !strcmp(argv[1], "_boot")) return boot_refresh() != 0;
+    if (argc > 1 && !strcmp(argv[1], "check")) {
+        const char *only = NULL, *workspace = "";
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--workspace") && i+1 < argc && argv[i+1][0] == '/' &&
+                strlen(argv[i+1]) < SPEC) workspace = argv[++i];
+            else if (only || !(only = format_name(argv[i]))) goto bad;
+        }
+        if (only && !system_type(only))
+            return fail("%s cannot hold a Linux system", only) != 0;
+        return check_system(only, workspace) != 0;
+    }
     struct job j = {0};
     bool plan = argc > 1 && !strcmp(argv[1], "plan");
     bool scheduled = argc > 1 && !strcmp(argv[1], "schedule");

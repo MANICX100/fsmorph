@@ -1,3 +1,51 @@
+# Verification for 0.7.0
+
+All conversions ran in virtual machines without network cards, on newly created disk images. No host partition, boot image, firmware setting or shutdown job was used.
+
+## System partition
+
+A Fedora 45 guest (Linux 7.2.11, dracut, SELinux enforcing, OpenZFS 2.4.5 built from source) booted through UEFI firmware and GRUB with `/boot` inside a 4.7 GiB system partition. Every conversion used the real setup, scheduler, reboot, dracut shutdown environment and a normal boot afterwards. The image left out firmware, network and graphics drivers and some documentation.
+
+| Case | Result |
+|---|---|
+| In memory, 6 GiB RAM | XFS → ZFS → ext4 → ZFS → XFS |
+| In memory, 6 GiB RAM | XFS → ext2 → F2FS → Btrfs → ZFS → F2FS → ext3 |
+| In memory, 6 GiB RAM, final source | XFS → F2FS → ZFS → Btrfs |
+| `--workspace`, 2.6 GiB RAM | XFS → ZFS → Btrfs |
+| Data partition | ext4 → XFS → ZFS on a ZFS system, then ZFS → F2FS on a Btrfs system |
+| Setup, then cancel | The new boot entry started the unchanged system |
+| Kernel added and removed on ZFS | The menu listed the new kernel first, left out one without ZFS and returned to its previous contents |
+| Power cut while writing ZFS | Partition left half written. The workspace image was written back and the system booted |
+| Missing package | Installed during setup. `dnf` was replaced by a stand-in because the guest had no network |
+| Refusals | Running kernel without ZFS, another kernel without F2FS, Secure Boot (simulated variable), full EFI partition, too little memory, NTFS, exFAT |
+
+After each boot the root type and a manifest of 29,536 lines were compared. It covers `/usr`, `/opt`, `/srv` and `/home`: file hashes, ownership, modes, timestamps, hard-link counts, SELinux labels and capabilities, plus hashes of `/etc`. Every manifest matched. The regular GRUB files and boot entries on disk hashed the same before and after setup.
+
+## Data partitions
+
+The 0.6.0 suite was repeated on Linux 7.4.0, and Ubuntu's 6.8.0-31 with OpenZFS 2.2.2. All 72 checks passed, including 39 conversions. A hash of all data disks outside the selected device matched before and after every conversion.
+
+GCC, Clang address and undefined behaviour sanitizers, GCC's analyzer, ShellCheck and two identical staged installs passed. Valgrind reported 6,892 allocations and frees, zero errors and three inherited descriptors.
+
+## Fixes to existing behaviour
+
+- **ZFS sources were refused with OpenZFS 2.4.5**, which leaves the state out of the listing fsmorph used. Both layouts are now read.
+- Data conversions were refused when the system partition was not ext4 or XFS. Every system type now works.
+
+## Performance
+
+Ten interleaved runs per build on a 340 MiB partition, in milliseconds. Ranges overlap on every route.
+
+| Route | 0.6.0 median (range) | 0.7.0 median (range) |
+|---|---:|---:|
+| ext4 → XFS | 351 (340–400) | 367 (338–392) |
+| ext4 → exFAT | 357.5 (342–381) | 360.5 (339–371) |
+| Direct ext4 → Btrfs | 33.5 (31–45) | 32 (30–36) |
+
+The sample ZFS plan took 458 and 459 µs before and 458 and 459 µs after, with 64 allocations totalling 14,944 bytes in both. Peak RSS was 3,184–3,284 KiB before and 3,272–3,500 KiB after. The unstripped build grew from 261,976 to 324,400 bytes.
+
+**Audit incomplete.** Physical hardware and firmware, distributions other than Fedora, packaged OpenZFS builds, real package installation, real kernel package updates on ZFS, firmware with Secure Boot, large systems, 4 KiB-sector disks, a power cut during an in-memory conversion, APFS, external helper memory and kernel memory were not tested. These samples cannot exclude small regressions.
+
 # Verification for 0.6.0
 
 All conversions ran in virtual machines without network cards, on newly created disk images. No host partition, boot image or shutdown job was used.

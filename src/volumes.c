@@ -318,12 +318,13 @@ int pool_partition(const struct volume *v, char *path)
         strcmp(names, "none\noff\n") ||
         capture(names, "zfs", "get", "-Hp", "-o", "value", "encryption", (char *)v->spec) ||
         strcmp(names, "off\n") ||
-        capture(devices, "zpool", "list", "-H", "-v", "-P", "-L", "-o", "name", pool))
+        capture(devices, "zpool", "list", "-H", "-v", "-P", "-L", pool))
         return fail("ZFS rewrite requires one unencrypted dataset and no snapshots or other volumes");
     char *line = strchr(devices, '\n');
-    char *end = line ? strchr(line + 1, '\n') : NULL;
+    char *end = line ? strchr(line + 1, '\n') : NULL, *state;
     if (!end || end[1] || strncmp(line, "\n\t/dev/", 7) ||
-        !strstr(line, "\tONLINE\n") || sscanf(line+2, "%255s", path) != 1)
+        !(state = strstr(line, "\tONLINE")) || !strchr("\t\n", state[7]) ||
+        sscanf(line+2, "%255s", path) != 1)
         return fail("need exactly one online ZFS partition");
     return 0;
 }
@@ -458,13 +459,15 @@ static int pin_system(struct job *j)
     struct stat st;
     int rc = -1;
     if (!root || strcmp(mnt_fs_get_root(root), "/") ||
-        !matches(j->src.type, mnt_fs_get_fstype(root)) || stat(mnt_fs_get_source(root), &st) ||
-        pin(&j->src, false) || st.st_rdev != j->src.dev) {
+        !matches(j->src.type, mnt_fs_get_fstype(root)) || pin(&j->src, false) ||
+        (zfs(&j->src) ? strcmp(mnt_fs_get_source(root), j->src.spec) ||
+                        pool_partition(&j->src, j->src.path) || identify(&j->src, false) :
+                        stat(mnt_fs_get_source(root), &st) || st.st_rdev != j->src.dev)) {
         fail("root must be a plain filesystem on one partition, without subvolumes or overlays");
         goto done;
     }
     if (protected_type(&j->src) || aliased(j) || !simple_tree(&j->src, "/") ||
-        statvfs("/", &used) || sysinfo(&info)) goto done;
+        statvfs("/", &used) || sysinfo(&info) || boot_ready(j)) goto done;
     uint64_t need = (used.f_blocks - used.f_bfree) * (uint64_t)used.f_frsize;
     if (*j->root.spec) {
         struct libmnt_fs *fs = mnt_table_find_target(table, j->root.spec, MNT_ITER_BACKWARD);
@@ -484,7 +487,7 @@ static int pin_system(struct job *j)
         fail("root is too large to stage in memory. Choose another partition with --workspace MOUNT");
         goto done;
     }
-    rc = boot_ready(j);
+    rc = 0;
 done:
     if (table) mnt_free_table(table);
     return rc ? fail("the system partition was not scheduled") : 0;
@@ -498,16 +501,21 @@ int pin_devices(struct job *j)
     int rc = -1;
     struct libmnt_fs *root = mnt_table_find_target(table, "/", MNT_ITER_BACKWARD);
     struct libmnt_fs *src = mnt_table_find_target(table, j->point, MNT_ITER_BACKWARD);
-    char path[PATH_MAX];
     if (!root || !src || has_child(table, j->point) ||
-        (strcmp(mnt_fs_get_fstype(root), "ext4") && strcmp(mnt_fs_get_fstype(root), "xfs")) ||
-        !realpath(mnt_fs_get_source(root), path) || strlen(path) >= SPEC ||
+        !system_type(mnt_fs_get_fstype(root)) || strlen(mnt_fs_get_source(root)) >= SPEC ||
         strcmp(mnt_fs_get_root(root), "/") || strcmp(mnt_fs_get_root(src), "/") ||
         !matches(j->src.type, mnt_fs_get_fstype(src))) goto done;
     strcpy(j->root.type, mnt_fs_get_fstype(root));
-    strcpy(j->root.path, path);
-    if (identify(&j->root, false) || j->root.dev != mnt_fs_get_devno(root) ||
-        pin(&j->src, false)) goto done;
+    if (zfs(&j->root)) {
+        strcpy(j->root.spec, mnt_fs_get_source(root));
+        if (dataset(&j->root, false) || pool_partition(&j->root, j->root.path) ||
+            identify(&j->root, false)) goto done;
+    } else {
+        struct stat st;
+        if (!realpath_spec(mnt_fs_get_source(root), j->root.path) || identify(&j->root, false) ||
+            stat("/", &st) || (strcmp(j->root.type, "btrfs") && st.st_dev != j->root.dev)) goto done;
+    }
+    if (pin(&j->src, false)) goto done;
     if (j->src.fat_bits && is_fat(j->dst.type) && j->src.fat_bits == atoi(j->dst.type+3)) {
         fail("source and destination FAT variants must differ");
         goto done;
@@ -711,6 +719,22 @@ cleanup:
     return rc;
 }
 
+int system_device(char device[SPEC], char type[SPEC])
+{
+    struct libmnt_table *table = mnt_new_table_from_file("/proc/self/mountinfo");
+    struct libmnt_fs *root = table ? mnt_table_find_target(table, "/", MNT_ITER_BACKWARD) : NULL;
+    struct volume v = {0};
+    int rc = -1;
+    if (root && strlen(mnt_fs_get_source(root)) < SPEC && strlen(mnt_fs_get_fstype(root)) < sizeof v.type) {
+        strcpy(type, mnt_fs_get_fstype(root));
+        strcpy(v.type, type);
+        strcpy(v.spec, mnt_fs_get_source(root));
+        rc = zfs(&v) ? pool_partition(&v, device) : realpath_spec(v.spec, device) ? 0 : -1;
+    }
+    if (table) mnt_free_table(table);
+    return rc ? fail("cannot find the system partition") : 0;
+}
+
 // Turn a partition or disk into something to convert (0) or format (1).
 int select_target(const char *name, char path[SPEC])
 {
@@ -895,14 +919,19 @@ int device_plan(struct job *j, const char *type, const char *name)
         fail("--workspace only applies to the system partition");
         goto done;
     }
-    if (j->sysroot && (pool || !system_type(type) || !system_type(detected))) {
-        fail("the system partition can be converted between ext4, XFS and Btrfs only");
+    if (j->sysroot && (!system_type(type) || !system_type(detected))) {
+        fail("%s cannot hold a Linux system. Use ext2, ext3, ext4, XFS, Btrfs, F2FS or ZFS", type);
         goto done;
+    }
+    if (j->sysroot && pool) {
+        char old[37];
+        if (saved_uuid(old)) goto done;
+        snprintf(tag, sizeof tag, "UUID=%s", old);
     }
     if (next != 1 || read_table("/etc/fstab", j->before) ||
         unlisted(j, source, point, detected, st.st_rdev) ||
         (j->sysroot && j->unlisted) ||
-        prepare_same(j, point, type, j->sysroot ? tag : partid ? target : NULL) ||
+        prepare_same(j, point, type, partid ? target : j->sysroot ? tag : NULL) ||
         !matches(j->src.type, detected) ||
         pin_devices(j) || j->src.dev != st.st_rdev ||
         (partid && strcmp(partid, j->src.partuuid))) goto done;

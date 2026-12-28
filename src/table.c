@@ -80,7 +80,7 @@ static bool generated_dataset(const char *spec)
 }
 
 static int options(char *out, size_t size, char *opts, const char *from, const char *to,
-                   const char *old, const char *dest)
+                   const char *old, const char *dest, bool sysroot)
 {
     char dependency[SPEC+64];
     snprintf(dependency, sizeof dependency, "x-systemd.requires=fsmorph-import@%.*s.service",
@@ -114,7 +114,8 @@ static int options(char *out, size_t size, char *opts, const char *from, const c
         if (strlen(out) + sizeof ",readwrite" > size) return fail("options too long");
         strcat(out, ",readwrite");
     }
-    if (!strcmp(to, "zfs")) {
+    // The initramfs imports the pool of a system partition.
+    if (!strcmp(to, "zfs") && !sysroot) {
         const char *dep = ",x-systemd.requires=zfs-import.target";
         if (generated_dataset(dest)) {
             snprintf(dependency, sizeof dependency, ",x-systemd.requires=fsmorph-import@%.*s.service",
@@ -199,7 +200,7 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
         return fail("source and destination types must differ");
     if (!spec && !is_ext(from))
         return fail("in place only supports ext2, ext3 or ext4 to btrfs. Supply an existing destination");
-    if (options(opts, sizeof opts, fields[3], from, type, fields[0], spec))
+    if (options(opts, sizeof opts, fields[3], from, type, fields[0], spec, sysroot))
         return -1;
     strcpy(j->src.spec, fields[0]);
     strcpy(j->src.type, from);

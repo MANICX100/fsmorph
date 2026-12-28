@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define VERSION "0.6.0"
+#define VERSION "0.7.0"
 #define MAX_TABLE 65536
 #define SPEC 256
 #define QUEUE "/run/initramfs/fsmorph.job"
@@ -35,6 +35,8 @@ struct job {
 };
 
 int fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// While set, only the first failure is kept here instead of being printed.
+extern char *first_failure;
 #define run(...) command(NULL, 0, (char *const[]){__VA_ARGS__, NULL})
 #define capture(buf, ...) command(buf, sizeof(buf), (char *const[]){__VA_ARGS__, NULL})
 int command(char *out, size_t size, char *const args[]);
@@ -43,10 +45,11 @@ int prepare(struct job *job, const char *point, const char *type, const char *sp
 int commit_table(const char *dir, const struct job *job);
 int copy_tree(const char *source, const char *dest);
 bool empty_directory(const char *path);
+int system_device(char device[SPEC], char type[SPEC]);
 int select_target(const char *name, char path[SPEC]);
 int blank_disk(struct volume *v, const char *name, bool clear);
 int built(const char *path, const char *type, uint64_t cluster, char spec[SPEC]);
-int make_target(struct volume *v, char *pool, uint64_t cluster);
+int make_target(struct volume *v, char *pool, uint64_t cluster, bool boot);
 int device_plan(struct job *job, const char *type, const char *path);
 int prepare_same(struct job *job, const char *point, const char *type, const char *saved);
 int import_pool(const char *name);
@@ -67,7 +70,15 @@ int queue_command(const char *cmd);
 
 bool system_type(const char *type);
 int boot_ready(struct job *j);
-int grub_reads(const char *device, const char *source);
+bool boot_pending(void);
+void boot_describe(const char *type);
+int boot_setup(struct job *j);
+int boot_refresh(void);
+int boot_entries(const char *root, const struct job *j);
+int boot_menu(FILE *f, const char *uuid, const char *dataset, const char *args,
+              char (*names)[SPEC], int count, const char *grub_dir);
+int saved_uuid(char uuid[37]);
+int grub_reads(const char *device, const char *source, const struct job *j);
 
 const char *format_name(const char *type);
 const char *mount_type(const char *type);
