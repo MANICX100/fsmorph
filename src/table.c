@@ -57,6 +57,8 @@ static bool data_path(const char *s)
     if (!s || *s != '/' || strlen(s) >= SPEC || s[strlen(s)-1] == '/' ||
         strstr(s, "//") || strstr(s, "/.") || strpbrk(s, "\r\n\t"))
         return false;
+    // Desktop sessions mount removable media here.
+    if (!strncmp(s, "/run/media/", 11)) return true;
     for (int i = 0; protected[i]; i++) {
         size_t n = strlen(protected[i]);
         if (!strncmp(s, protected[i], n) && (!s[n] || s[n] == '/'))
@@ -149,8 +151,9 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
             p += strspn(p, " \t");
             if (!*p || *p == '#')
                 break;
+            bool last = !p[strcspn(p, " \t")];
             v[n] = strsep(&p, " \t");
-            if (!p) {
+            if (last) {
                 n++;
                 break;
             }

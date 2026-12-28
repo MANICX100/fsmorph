@@ -7,7 +7,7 @@
 ![C11](https://img.shields.io/badge/toolchain-C11-blue)
 ![License unspecified](https://img.shields.io/badge/license-unspecified-lightgrey)
 
-**fsmorph** changes the filesystem on a Linux data partition during a reboot, and formats blank disks on the spot. It supports **XFS, ZFS, ext2, ext3, ext4, Btrfs, F2FS, FAT12, FAT16, FAT32, NTFS, exFAT, HFS+ and APFS**. Give it the filesystem you want and the partition you use today. It detects the current filesystem, keeps the mount point and updates `/etc/fstab`.
+**fsmorph** changes the filesystem on a mounted Linux data partition or disk during a reboot, and formats blank disks on the spot. It supports **XFS, ZFS, ext2, ext3, ext4, Btrfs, F2FS, FAT12, FAT16, FAT32, NTFS, exFAT, HFS+ and APFS**. Give it the filesystem you want and the partition or disk you use today. It detects the current filesystem, keeps the mount point and updates `/etc/fstab`.
 
 > [!CAUTION]
 > **fsmorph is experimental and inherently dangerous.** You're welcome to use it at your own risk. The authors accept no responsibility for lost data, damage to your computer or an unbootable system. Keep an independent, tested backup. An interrupted rewrite can destroy the entire partition.
@@ -15,7 +15,7 @@
 ## Install
 
 ```sh
-git clone --depth=2 --branch v0.4.0 https://github.com/MANICX100/fsmorph.git && make -C fsmorph && doas make -C fsmorph install
+git clone --depth=2 --branch v0.5.0 https://github.com/MANICX100/fsmorph.git && make -C fsmorph && doas make -C fsmorph install
 ```
 
 The build uses a C11 compiler, Make and development headers for libblkid, libmount and libuuid. `sudo` also works in place of `doas`. Reboot jobs need systemd and dracut. [One-time setup and recovery](SETUP.md) covers the filesystem tools and shutdown image.
@@ -44,13 +44,24 @@ These are independent examples. Only one job can be pending. To try the planner 
 
 **Any GPT or MBR partition** can be selected, including MBR logical partitions. fsmorph writes only inside the selected partition. The partition table, its type codes and every other partition stay as they are. Boot, EFI and Windows recovery partitions are refused, and so are overlapping partitions, partitions that moved after scheduling and partitions named by a second fstab entry.
 
-**A disk without partitions** has nothing to migrate, so fsmorph runs the matching mkfs immediately, without a reboot:
+**Whole disks** work too. fsmorph picks the action from what the disk holds:
+
+| Disk | Result |
+|---|---|
+| Mounted filesystem directly on the disk | Conversion scheduled for the next reboot, files kept |
+| One usable partition | That partition is selected and its conversion scheduled |
+| Several partitions | Lists them so you can choose one |
+| Blank, or an empty partition table | Formatted immediately after you type `FORMAT`, using `zpool create` for ZFS and mkfs otherwise |
+| Unmounted filesystem or ZFS pool | Left alone. Mount it first |
+| Swap, LVM, RAID or encryption | Left alone. There are no files to convert |
 
 ```sh
-doas fsmorph ext4 /dev/sdb      # Asks for FORMAT, then creates and checks the filesystem
+doas fsmorph ext4 /dev/sdb
 ```
 
-The disk must be unused. If it holds partitions, a filesystem, swap, RAID, LVM, encryption or any other signature libblkid recognizes, fsmorph refuses and changes nothing. Data without a recognizable signature cannot be detected, so check the device name before typing `FORMAT`. ZFS on a blank disk needs `zpool create`.
+Partitions of 8 MiB or less, such as the ZFS reserved area, don't count as usable. Data without a signature libblkid recognizes cannot be detected, so check the device name before typing `FORMAT`.
+
+**An fstab entry is optional.** Without one, as with removable media on a desktop, the mounted filesystem is still converted and fstab stays unchanged. A new ZFS pool then needs importing after the reboot, using the command fsmorph prints.
 
 ## Cluster sizes and compatibility
 
@@ -76,7 +87,7 @@ Unusual sizes get a warning. A cluster must occupy whole logical sectors and lea
 
 **Separate destination** mode keeps the original data intact. For example, `doas fsmorph schedule /data zfs tank/data --accept-data-loss` queues a copy to an existing empty legacy dataset.
 
-Supported sources are mounted, single-partition data filesystems with a matching fstab entry. Root, boot, RAID, LVM, encrypted mappings, nested mounts, Btrfs subvolumes and ZFS pools with snapshots or additional datasets are outside the same-partition workflow. ZFS targets need a GPT partition UUID or a unique MBR disk signature.
+Supported sources are mounted data filesystems on one partition or disk. Root, boot, RAID, LVM, encrypted mappings, nested mounts, Btrfs subvolumes and ZFS pools with snapshots or additional datasets are outside the same-partition workflow. A ZFS target on a partition needs a GPT partition UUID or a unique MBR disk signature.
 
 ## Benchmarks
 

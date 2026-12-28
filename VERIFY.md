@@ -1,3 +1,42 @@
+# Verification for 0.5.0
+
+Virtual machines received only newly created disk images. No host partition, boot image or shutdown job was used.
+
+## Coverage
+
+QEMU with KVM ran Linux 7.4.0, and Ubuntu's 6.8.0-31 with OpenZFS 2.2.2 for the ZFS routes. Guests ran real udev. Service readiness, initramfs listings and the queue handoff were simulated. All 72 checks passed on the final source, including 39 conversions.
+
+| Area | Result |
+|---|---|
+| Mounted whole disks | 11 conversions among ext3, ext4, XFS, Btrfs, F2FS, exFAT, NTFS, FAT32 and HFS+, including direct ext4 → Btrfs |
+| No fstab entry | Whole disk and GPT partition mounted at a desktop path with a space. fstab stayed identical |
+| Disk with one partition | The partition was selected and converted |
+| ZFS | `zpool create` on blank disks and empty tables, export, boot import and remount. Whole disk, MBR and GPT conversions in both directions |
+| Blank disks | 11 other filesystems created and mounted, with no partitions added |
+| Refusals | Several partitions, system disk, unmounted filesystem or pool, active and idle swap, loop, extended, EFI, aliased, overlapping |
+
+**Every conversion compared a hash of all data disks outside the selected device before and after. The hashes always matched.** Refusals hashed all data disks in full. Payloads were compared by SHA-256.
+
+GCC, Clang address and undefined behaviour sanitizers, GCC's analyzer, ShellCheck and two identical staged installs passed. Valgrind reported 6,866 allocations and frees, zero errors and three inherited descriptors.
+
+## Fix to existing behaviour
+
+An HFS+ target occasionally failed its check with stale counts, in two of roughly 125 runs, and the job stopped before the source was written. The likely cause is another process, such as udev, caching blocks of the staging device during the copy. The image is now checked through a fresh loop device. It passed 270 consecutive HFS+ runs with a competing prober. The previous release passed all 90 control runs, so the failure is rare and the cause is inferred.
+
+## Performance
+
+Ten interleaved runs per build on a 340 MiB partition, in milliseconds. Ranges overlap on every route.
+
+| Route | 0.4.0 median (range) | 0.5.0 median (range) |
+|---|---:|---:|
+| ext4 → XFS | 358.5 (317–385) | 358 (317–391) |
+| ext4 → exFAT | 359 (324–393) | 348.5 (341–374) |
+| Direct ext4 → Btrfs | 33 (31–49) | 39 (29–46) |
+
+The sample ZFS plan took 465 and 473 µs before and 468 and 470 µs after, with 64 allocations totalling 14,944 bytes in both. The unstripped build grew from 210,640 to 221,688 bytes.
+
+**Audit incomplete.** Physical hardware, a real dracut reboot, power loss, large datasets, 4 KiB-sector disks, APFS, external helper memory and kernel memory were not tested. These samples cannot exclude small regressions.
+
 # Verification for 0.4.0
 
 Virtual machines received only newly created disk images. No host partition, boot image or shutdown job was used.

@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define VERSION "0.4.0"
+#define VERSION "0.5.0"
 #define MAX_TABLE 65536
 #define SPEC 256
 #define QUEUE "/run/initramfs/fsmorph.job"
@@ -28,7 +28,7 @@ struct volume {
 struct job {
     char version[16], point[SPEC];
     struct volume root, src, dst;
-    uint8_t inplace;
+    uint8_t inplace, unlisted;
     uint64_t cluster;
     size_t preview;
     char before[MAX_TABLE], after[MAX_TABLE];
@@ -43,7 +43,7 @@ int prepare(struct job *job, const char *point, const char *type, const char *sp
 int commit_table(const char *dir, const struct job *job);
 int copy_tree(const char *source, const char *dest);
 bool empty_directory(const char *path);
-bool whole_disk(const char *name);
+int select_target(const char *name, char path[SPEC]);
 int blank_disk(struct volume *v, const char *name, bool clear);
 int built(const char *path, const char *type, uint64_t cluster, char spec[SPEC]);
 int make_target(struct volume *v, char *pool, uint64_t cluster);

@@ -135,9 +135,16 @@ int format_image(const struct volume *v, uint64_t cluster)
         snprintf(sector, sizeof sector, "%u", logical);
         snprintf(size, sizeof size, "%" PRIu64, cluster / logical);
         char *bits = (char *)v->type + 3;
+        // Newer builders add an MBR to a whole disk unless told otherwise. Older
+        // ones reject the option before opening the device.
+        if (!(cluster ? run("mkfs.fat", "--mbr=n", "-I", "-F", bits, "-S", sector, "-s", size, path) :
+                        run("mkfs.fat", "--mbr=n", "-I", "-F", bits, "-S", sector, path))) return 0;
         return cluster ? run("mkfs.fat", "-I", "-F", bits, "-S", sector, "-s", size, path) :
                          run("mkfs.fat", "-I", "-F", bits, "-S", sector, path);
     }
+    if (!strcmp(v->type, "exfat") &&
+        !(cluster ? run("mkfs.exfat", "-P", "none", "-c", size, path) :
+                    run("mkfs.exfat", "-P", "none", path))) return 0;
     if (!strcmp(v->type, "exfat"))
         return cluster ? run("mkfs.exfat", "-c", size, path) : run("mkfs.exfat", path);
     if (!strcmp(v->type, "ntfs"))

@@ -18,7 +18,8 @@ static const char usage[] =
     "  fsmorph schedule MOUNT TYPE [DEST] [--cluster-size SIZE] --accept-data-loss\n"
     "  fsmorph status | cancel\n"
     "PARTITION is a /dev path, UUID=, LABEL=, PARTUUID= or PARTLABEL=.\n"
-    "DISK is an unused /dev disk without partitions or data. It is formatted at once.\n"
+    "DISK with a mounted filesystem or a single partition is converted on reboot.\n"
+    "DISK without partitions or data is formatted at once.\n"
     "TYPE is xfs, zfs, ext2, ext3, ext4, btrfs, f2fs, fat12, fat16, fat32, ntfs, exfat,\n"
     "hfsplus or apfs.\n"
     "SIZE is bytes, KiB or MiB for a new FAT, NTFS, exFAT, HFS+ or APFS image.\n"
@@ -69,7 +70,7 @@ static bool valid_job(const struct job *j)
             return false;
     }
     if (!memchr(j->point, 0, SPEC) || !memchr(j->before, 0, MAX_TABLE) ||
-        !memchr(j->after, 0, MAX_TABLE) || j->inplace > REWRITE ||
+        !memchr(j->after, 0, MAX_TABLE) || j->inplace > REWRITE || j->unlisted > 1 ||
         (strcmp(j->root.type, "ext4") && strcmp(j->root.type, "xfs")))
         return false;
     struct job check = {0};
@@ -89,7 +90,7 @@ int schedule(struct job *j)
         lstat("/run/initramfs", &st) || !S_ISDIR(st.st_mode) || st.st_uid ||
         (st.st_mode & 0022) || lstat("/etc/fstab", &st) || !S_ISREG(st.st_mode) ||
         st.st_nlink != 1 || st.st_uid || (st.st_mode & 0022) ||
-        !lstat("/etc/" BACKUP, &st) || errno != ENOENT)
+        (!j->unlisted && (!lstat("/etc/" BACKUP, &st) || errno != ENOENT)))
         return fail("need root, trusted fstab without a prior backup and a RAM shutdown directory");
     if (ready(j) || (!j->src.dev && (pin_devices(j) || geometry(j, true)))) return -1;
     strcpy(j->version, VERSION);
@@ -113,14 +114,19 @@ static int interactive(struct job *j)
 {
     const char *path = j->src.path;
     describe(j);
-    printf("Selected partition: %s, %" PRIu64 " bytes at sector %" PRIu64 " (%s type %s)\n"
-           "The partition table, its type code and all other partitions are left alone.\n",
+    printf("Selected device: %s, %" PRIu64 " bytes at sector %" PRIu64 " (%s type %s)\n"
+           "Nothing outside this device is changed.\n",
            path, j->src.bytes, j->src.start, j->src.scheme, j->src.ptype);
     const char *record = j->after + j->preview;
-    printf("Proposed fstab entry\n%.*s\n", (int)strcspn(record, "\n"), record);
+    if (j->unlisted) {
+        printf("Mounted without an fstab entry, so fstab will not change. New source: %s\n", j->dst.spec);
+        if (!strcmp(j->dst.type, "zfs"))
+            printf("After reboot, run fsmorph _import %.*s to import the pool.\n",
+                   (int)strcspn(j->dst.spec, "/"), j->dst.spec);
+    } else printf("Proposed fstab entry\n%.*s\n", (int)strcspn(record, "\n"), record);
     if (j->inplace == REWRITE)
         puts("This builds a new filesystem in RAM or on the root filesystem, then\n"
-             "overwrites the original partition. An interruption can destroy all data.");
+             "overwrites the original data. An interruption can destroy all data.");
     puts("Use at your own risk. The authors accept no responsibility for data loss\n"
          "or damage to your computer. Verify your backup first.");
     char answer[64];
@@ -143,7 +149,7 @@ static int interactive(struct job *j)
 static int format_disk(struct job *j, const char *type, const char *name)
 {
     struct volume v = {0};
-    if (!strcmp(type, "zfs")) return fail("use zpool create for a blank disk");
+    bool zfs = !strcmp(type, "zfs");
     if (blank_disk(&v, name, false)) return -1;
     strcpy(v.type, type);
     strcpy(j->dst.type, type);
@@ -155,7 +161,7 @@ static int format_disk(struct job *j, const char *type, const char *name)
            "Type FORMAT to create %s on the whole disk, or press Enter to cancel: ",
            v.path, v.bytes, type);
     fflush(stdout);
-    char answer[16], spec[SPEC], id[37], pool[SPEC];
+    char answer[16], spec[SPEC], id[37], pool[SPEC] = "";
     if (!fgets(answer, sizeof answer, stdin) || strcmp(answer, "FORMAT\n")) {
         puts("Cancelled. Nothing changed.");
         return 0;
@@ -163,9 +169,20 @@ static int format_disk(struct job *j, const char *type, const char *name)
     uuid_t uuid;
     uuid_generate_random(uuid);
     uuid_unparse_lower(uuid, id);
-    snprintf(v.spec, sizeof v.spec, "UUID=%s", id);
-    if (blank_disk(&v, name, true) || make_target(&v, pool, j->cluster) ||
-        built(v.path, type, j->cluster, spec) || check_fs(&v)) return -1;
+    snprintf(v.spec, sizeof v.spec, zfs ? POOL_PREFIX "%s/data" : "UUID=%s", id);
+    if (blank_disk(&v, name, true)) return -1;
+    if (make_target(&v, pool, j->cluster)) {
+        if (*pool) run("zpool", "export", pool);
+        return -1;
+    }
+    if (zfs) {
+        printf("Created pool %s on %s. To mount it now, run\nmount -t zfs %s MOUNTPOINT\n"
+               "To mount it at boot, add\n%s MOUNTPOINT zfs "
+               "defaults,x-systemd.requires=fsmorph-import@%s.service 0 0\n",
+               pool, v.path, v.spec, v.spec, pool);
+        return 0;
+    }
+    if (built(v.path, type, j->cluster, spec) || check_fs(&v)) return -1;
     printf("Created and checked %s on %s. To mount it at boot, add\n%s MOUNTPOINT %s defaults%s 0 %d\n",
            type, v.path, spec, mount_type(type), !strcmp(type, "apfs") ? ",readwrite" : "",
            is_ext(type) ? 2 : 0);
@@ -248,8 +265,10 @@ int main(int argc, char **argv)
     if (scheduled && !accepted) goto bad;
     if (device) {
         if (geteuid()) return fail("run as root to stage a conversion") != 0;
-        if (whole_disk(argv[2])) return format_disk(&j, type, argv[2]) != 0;
-        return device_plan(&j, type, argv[2]) || geometry(&j, true) || interactive(&j);
+        char path[SPEC];
+        int blank = select_target(argv[2], path);
+        if (blank) return blank < 0 || format_disk(&j, type, path);
+        return device_plan(&j, type, path) || geometry(&j, true) || interactive(&j);
     }
     if (read_table(file, j.before) ||
         (!dest && (plan || supports_cluster_size(type)) ? prepare_same(&j, argv[2], type, NULL) :

@@ -99,6 +99,10 @@ static void partitions(void)
         assert(!prepare_same(&j, "/data", "btrfs", NULL) && j.inplace == DIRECT);
         assert(!strncmp(j.after, sources[i], strlen(sources[i])));
     }
+    strcpy(j.before, A " /run/media/me/My\\040Stick xfs defaults 0 0\n");
+    assert(!prepare_same(&j, "/run/media/me/My Stick", "ext4", NULL));
+    assert(prepare_same(&j, "/run/data", "ext4", NULL) && prepare_same(&j, "/run/media", "ext4", NULL));
+    strcpy(j.before, "PARTUUID=1234abcd-05 /data ext3 defaults 0 2\n");
     // Destinations still need an unambiguous filesystem UUID.
     assert(prepare(&j, "/data", "xfs", "LABEL=data") && prepare(&j, "/data", "xfs", "/dev/sdz6"));
     assert(!prepare_same(&j, "/data", "zfs", "fsmorph_1234abcd-05/data"));

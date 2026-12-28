@@ -1,5 +1,6 @@
 #include "fsmorph.h"
 
+#include <blkid/blkid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -34,7 +35,15 @@ int import_pool(const char *name)
         if (!strcmp(strsep(&p, "\n"), name)) return 0;
     char path[96];
     snprintf(path, sizeof path, "/dev/disk/by-partuuid/%.36s", name + strlen(POOL_PREFIX));
-    return run("zpool", "import", "-N", "-d", path, "-o", "cachefile=none", (char *)name);
+    // A pool on a whole disk has no partition named after it. Find its label.
+    char label[SPEC], *disk = NULL;
+    snprintf(label, sizeof label, "LABEL=%s", name);
+    if (access(path, F_OK) && !(disk = blkid_evaluate_spec(label, NULL)))
+        return fail("cannot find a device for pool %s", name);
+    int rc = run("zpool", "import", "-N", "-d", disk ? disk : path, "-o", "cachefile=none",
+                 (char *)name);
+    free(disk);
+    return rc;
 }
 
 // Refuse an anonymous ZFS root with files hidden outside the selected dataset.
@@ -112,8 +121,15 @@ static int build_image(struct job *j, int image)
         if (detach(DST)) rc = -1;
     }
     if (*pool && run("zpool", "export", pool)) rc = -1;
-    if (!rc && (fsync(loop) || check_fs(&v) ||
-                (supports_cluster_size(v.type) && staged_identity(j, v.path)))) rc = -1;
+    // Probes such as udev can cache blocks through the device while the mounted
+    // filesystem writes around that cache. Check through a new loop device,
+    // which starts without any cached blocks.
+    if (fsync(loop)) rc = -1;
+    if (close(loop) || fsync(image)) rc = -1;
+    if (rc) return rc;
+    loop = loop_open(image, v.path, j->src.sector);
+    if (loop < 0) return -1;
+    if (check_fs(&v) || (supports_cluster_size(v.type) && staged_identity(j, v.path))) rc = -1;
     if (close(loop) || fsync(image)) rc = -1;
     return rc;
 }
@@ -242,6 +258,6 @@ done:
     if (ram && rmdir(RAM)) rc = -1;
     if (rc) return fail("rewrite aborted. Inspect the partition before use");
     if (root_table(j, true)) return fail("partition rewritten but fstab needs manual inspection");
-    puts("fsmorph: rewrite verified and fstab updated");
+    puts(j->unlisted ? "fsmorph: rewrite verified" : "fsmorph: rewrite verified and fstab updated");
     return 0;
 }
