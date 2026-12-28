@@ -9,7 +9,8 @@ fsmorph runs on systemd systems with dracut shutdown support. The build needs Li
 | Component | Purpose |
 |---|---|
 | util-linux, kmod, rsync with ACL and xattr support | Mounts, drivers, file copy and checksum verification |
-| e2fsprogs, xfsprogs, btrfs-progs | Filesystem checks, image creation and direct ext4 conversion |
+| e2fsprogs, xfsprogs, btrfs-progs | Filesystem checks, image creation and direct ext conversion |
+| f2fs-tools | Required for F2FS routes |
 | OpenZFS kernel module, zfs, zpool, mount.zfs | Required for ZFS routes |
 | dracut-shutdown.service | Restores the shutdown environment before systemd releases the original root |
 
@@ -43,12 +44,14 @@ The NTFS check is limited. Resolve dirty or hibernated volumes in Windows first.
 
 ## Storage layouts
 
-- The operating system lives on a separate plain XFS or ext4 partition. A data partition must be mounted once with a single six-field fstab entry using `UUID=...` or a legacy ZFS dataset name. Unsupported options, nested mounts and duplicate source records stop the plan.
+- The operating system lives on a separate plain XFS or ext4 partition. A data partition must be mounted once with a single six-field fstab entry using `UUID=`, `LABEL=`, `PARTUUID=`, `PARTLABEL=`, a `/dev` path or a legacy ZFS dataset name. A rewrite replaces it with the new `UUID=`. Unsupported options, nested mounts and duplicate source records stop the plan.
 - A ZFS source needs one online partition, an empty pool root with `mountpoint=none` and one unencrypted dataset with `mountpoint=legacy`, POSIX ACLs and xattrs. The pool must stay imported until the shutdown worker runs. The worker checks the pool and exports it before writing. No forced import is used.
-- A new ZFS pool uses the GPT partition UUID in its name. Its legacy dataset is `fsmorph_<partition-uuid>/data`. The fstab dependency starts an import service for that pool during boot. The service uses the partition UUID link if the pool is absent. Existing datasets used for separate copies need normal boot import configured.
+- The partition table on disk must match the one the kernel is using. Mapped devices such as LVM, RAID, LUKS and loop devices are unsupported.
+- F2FS filesystems that span several devices are refused.
+- A new ZFS pool uses the partition UUID in its name. MBR partitions use the disk signature and partition number, such as `1234abcd-05`. Its legacy dataset is `fsmorph_<partition-uuid>/data`. The fstab dependency starts an import service for that pool during boot. The service uses the partition UUID link if the pool is absent. Existing datasets used for separate copies need normal boot import configured.
 - A separate destination must be unmounted and empty. An empty lost+found directory is allowed. A block destination is specified by UUID, for example `fsmorph plan /data ext4 UUID=168181e3-82ee-49e1-9df1-b5692f468721`. The plan command reads fstab only and uses illustrative new identifiers for rewrites. The device command resolves the actual partition and shows the proposed record before confirmation.
 - Space estimates use source filesystem usage. Compression, sparse files, metadata and sharing can make actual needs differ. The worker uses a tmpfs capped at half of free memory if the estimate plus 256 MiB fits. Otherwise it checks for the estimate plus 128 MiB on root. A failed staging or verification step aborts before the rewrite. A disk-backed image can temporarily fill root and can leave sensitive data in its free space.
-- Between XFS, ext4, Btrfs and ZFS, [rsync](https://download.samba.org/pub/rsync/rsync.1) preserves numeric ownership, permissions, hard links, symbolic links, POSIX ACLs and supported extended attributes. Snapshots, quotas, reflink sharing, project IDs and filesystem-specific properties do not transfer. Review security labels, custom mount units and references to the old UUID outside fstab.
+- Between XFS, ext2, ext3, ext4, Btrfs, F2FS and ZFS, [rsync](https://download.samba.org/pub/rsync/rsync.1) preserves numeric ownership, permissions, hard links, symbolic links, POSIX ACLs and supported extended attributes. Snapshots, quotas, reflink sharing, project IDs and filesystem-specific properties do not transfer. Review security labels, custom mount units and references to the old UUID outside fstab.
 
 ## Shutdown and recovery
 

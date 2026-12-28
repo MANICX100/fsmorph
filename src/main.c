@@ -9,18 +9,22 @@
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
 
 static const char usage[] =
     "fsmorph " VERSION "  UNSAFE - may cause permanent data loss or boot failure.\n"
-    "  fsmorph TYPE /dev/PARTITION [--cluster-size SIZE]\n"
+    "  fsmorph TYPE PARTITION|DISK [--cluster-size SIZE]\n"
     "  fsmorph plan MOUNT TYPE [DEST] [--cluster-size SIZE] [--fstab FILE]\n"
     "  fsmorph schedule MOUNT TYPE [DEST] [--cluster-size SIZE] --accept-data-loss\n"
     "  fsmorph status | cancel\n"
-    "TYPE is xfs, zfs, ext4, btrfs, fat12, fat16, fat32, ntfs, exfat, hfsplus or apfs.\n"
+    "PARTITION is a /dev path, UUID=, LABEL=, PARTUUID= or PARTLABEL=.\n"
+    "DISK is an unused /dev disk without partitions or data. It is formatted at once.\n"
+    "TYPE is xfs, zfs, ext2, ext3, ext4, btrfs, f2fs, fat12, fat16, fat32, ntfs, exfat,\n"
+    "hfsplus or apfs.\n"
     "SIZE is bytes, KiB or MiB for a new FAT, NTFS, exFAT, HFS+ or APFS image.\n"
     "DEST is an existing empty UUID=<uuid>\n"
-    "or legacy pool/dataset for a separate copy. Only ext4 to btrfs uses\n"
-    "a direct conversion. Other same-partition routes rewrite the partition.\n"
+    "or legacy pool/dataset for a separate copy. Only ext2, ext3 or\n"
+    "ext4 to btrfs uses a direct conversion. Other same-partition routes rewrite the partition.\n"
     "Plans only read fstab. Scheduling queues one dracut reboot shutdown job.\n";
 
 static void describe(const struct job *j)
@@ -60,7 +64,8 @@ static bool valid_job(const struct job *j)
         if (!memchr(v->type, 0, sizeof v->type) || !memchr(v->spec, 0, SPEC) ||
             !memchr(v->path, 0, SPEC) || !memchr(v->uuid, 0, sizeof v->uuid) ||
             !memchr(v->pool_id, 0, sizeof v->pool_id) ||
-            !memchr(v->partuuid, 0, sizeof v->partuuid))
+            !memchr(v->partuuid, 0, sizeof v->partuuid) ||
+            !memchr(v->scheme, 0, sizeof v->scheme) || !memchr(v->ptype, 0, sizeof v->ptype))
             return false;
     }
     if (!memchr(j->point, 0, SPEC) || !memchr(j->before, 0, MAX_TABLE) ||
@@ -104,9 +109,13 @@ int schedule(struct job *j)
     return 0;
 }
 
-static int interactive(struct job *j, const char *path)
+static int interactive(struct job *j)
 {
+    const char *path = j->src.path;
     describe(j);
+    printf("Selected partition: %s, %" PRIu64 " bytes at sector %" PRIu64 " (%s type %s)\n"
+           "The partition table, its type code and all other partitions are left alone.\n",
+           path, j->src.bytes, j->src.start, j->src.scheme, j->src.ptype);
     const char *record = j->after + j->preview;
     printf("Proposed fstab entry\n%.*s\n", (int)strcspn(record, "\n"), record);
     if (j->inplace == REWRITE)
@@ -127,6 +136,39 @@ static int interactive(struct job *j, const char *path)
     if (fgets(answer, sizeof answer, stdin) && !strcmp(answer, "now\n"))
         return run("systemctl", "reboot");
     puts("Reboot deferred.");
+    return 0;
+}
+
+// A blank disk has nothing to migrate, so build the filesystem immediately.
+static int format_disk(struct job *j, const char *type, const char *name)
+{
+    struct volume v = {0};
+    if (!strcmp(type, "zfs")) return fail("use zpool create for a blank disk");
+    if (blank_disk(&v, name, false)) return -1;
+    strcpy(v.type, type);
+    strcpy(j->dst.type, type);
+    j->src.bytes = v.bytes;
+    j->src.sector = v.sector;
+    j->inplace = REWRITE;
+    if (geometry(j, true)) return -1;
+    printf("%s (%" PRIu64 " bytes) has no partitions or recognized data.\n"
+           "Type FORMAT to create %s on the whole disk, or press Enter to cancel: ",
+           v.path, v.bytes, type);
+    fflush(stdout);
+    char answer[16], spec[SPEC], id[37], pool[SPEC];
+    if (!fgets(answer, sizeof answer, stdin) || strcmp(answer, "FORMAT\n")) {
+        puts("Cancelled. Nothing changed.");
+        return 0;
+    }
+    uuid_t uuid;
+    uuid_generate_random(uuid);
+    uuid_unparse_lower(uuid, id);
+    snprintf(v.spec, sizeof v.spec, "UUID=%s", id);
+    if (blank_disk(&v, name, true) || make_target(&v, pool, j->cluster) ||
+        built(v.path, type, j->cluster, spec) || check_fs(&v)) return -1;
+    printf("Created and checked %s on %s. To mount it at boot, add\n%s MOUNTPOINT %s defaults%s 0 %d\n",
+           type, v.path, spec, mount_type(type), !strcmp(type, "apfs") ? ",readwrite" : "",
+           is_ext(type) ? 2 : 0);
     return 0;
 }
 
@@ -206,7 +248,8 @@ int main(int argc, char **argv)
     if (scheduled && !accepted) goto bad;
     if (device) {
         if (geteuid()) return fail("run as root to stage a conversion") != 0;
-        return device_plan(&j, type, argv[2]) || geometry(&j, true) || interactive(&j, argv[2]);
+        if (whole_disk(argv[2])) return format_disk(&j, type, argv[2]) != 0;
+        return device_plan(&j, type, argv[2]) || geometry(&j, true) || interactive(&j);
     }
     if (read_table(file, j.before) ||
         (!dest && (plan || supports_cluster_size(type)) ? prepare_same(&j, argv[2], type, NULL) :

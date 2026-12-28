@@ -11,5 +11,5 @@ installkernel() {
 }
 install() {
     inst_multiple mkfs.ext4 mkfs.xfs mkfs.btrfs
-    inst_multiple -o mkfs.fat mkfs.exfat mkfs.ntfs mkfs.hfsplus mkapfs
+    inst_multiple -o mkfs.ext2 mkfs.ext3 mkfs.f2fs mkfs.fat mkfs.exfat mkfs.ntfs mkfs.hfsplus mkapfs
 }

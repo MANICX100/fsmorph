@@ -1,6 +1,7 @@
 #include "fsmorph.h"
 
 #include <blkid/blkid.h>
+#include <dirent.h>
 #include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -62,20 +63,100 @@ static uint64_t allocation_unit(int fd, const char *type)
     return sector * boot[13];
 }
 
-int staged_identity(struct job *j, const char *path)
+int built(const char *path, const char *type, uint64_t cluster, char spec[SPEC])
 {
     blkid_probe p = blkid_new_probe_from_filename(path);
     const char *uuid;
-    char spec[SPEC], point[SPEC];
     bool ok = p && !blkid_probe_set_superblocks_flags(p, BLKID_SUBLKS_DEFAULT | BLKID_SUBLKS_VERSION) &&
               !blkid_probe_enable_partitions(p, 1) && !blkid_do_safeprobe(p) &&
-              signature(p, j->dst.type, &uuid) &&
-              (!j->cluster || allocation_unit(blkid_probe_get_fd(p), j->dst.type) == j->cluster);
-    if (ok) snprintf(spec, sizeof spec, "UUID=%s", uuid);
+              signature(p, type, &uuid) &&
+              (!cluster || allocation_unit(blkid_probe_get_fd(p), type) == cluster);
+    if (ok) snprintf(spec, SPEC, "UUID=%s", uuid);
     if (p) blkid_free_probe(p);
-    if (!ok) return fail("staged filesystem, UUID or cluster size does not match the request");
+    return ok ? 0 : fail("new filesystem, UUID or cluster size does not match the request");
+}
+
+int staged_identity(struct job *j, const char *path)
+{
+    char spec[SPEC], point[SPEC];
+    if (built(path, j->dst.type, j->cluster, spec)) return -1;
     strcpy(point, j->point);
     return prepare_same(j, point, j->dst.type, spec);
+}
+
+static int sysfs_number(int dir, const char *name, uint64_t *value)
+{
+    char text[32];
+    int fd = openat(dir, name, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    text[n] = 0;
+    char *end;
+    errno = 0;
+    *value = strtoull(text, &end, 10);
+    return errno || end == text || (*end && *end != '\n') ? -1 : 0;
+}
+
+// The kernel confines writes to the extent it holds for this partition. Make
+// sure no sibling shares any of that extent. An extended MBR partition is
+// exposed as a tiny stub, so ordinary logical partitions never overlap it.
+static int placement(struct volume *v)
+{
+    char link[64], node[PATH_MAX];
+    snprintf(link, sizeof link, "/sys/dev/block/%u:%u", major(v->dev), minor(v->dev));
+    if (!realpath(link, node)) return fail("cannot inspect partition layout: %m");
+    char *self = strrchr(node, '/');
+    *self++ = 0;
+    DIR *disk = opendir(node);
+    if (!disk) return fail("cannot inspect partition layout: %m");
+    uint64_t number, size, other, length;
+    int fd = openat(dirfd(disk), self, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    bool ok = fd >= 0 && !sysfs_number(fd, "partition", &number) &&
+              !sysfs_number(fd, "start", &v->start) && !sysfs_number(fd, "size", &size) &&
+              size == v->bytes / 512;
+    if (fd >= 0) close(fd);
+    while (ok) {
+        errno = 0;
+        struct dirent *e = readdir(disk);
+        if (!e) {
+            ok = !errno;
+            break;
+        }
+        if (*e->d_name == '.' || !strcmp(e->d_name, self)) continue;
+        fd = openat(dirfd(disk), e->d_name, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) {
+            ok = errno == ENOTDIR || errno == ELOOP;
+            continue;
+        }
+        if (!faccessat(fd, "partition", F_OK, 0))
+            ok = !sysfs_number(fd, "start", &other) && !sysfs_number(fd, "size", &length) &&
+                 (other >= v->start + size || v->start >= other + length);
+        close(fd);
+    }
+    closedir(disk);
+    return ok ? 0 : fail("partition overlaps another or its layout is unreadable");
+}
+
+// These hold boot code or recovery images even when they contain an ordinary
+// filesystem mounted at a data path.
+static bool protected_type(const struct volume *v)
+{
+    static const char *const types[] = {
+        "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "0xef", // EFI system
+        "bc13c2ff-59e6-4262-a352-b275fd6f7172", "0xea", // extended boot loader
+        "21686148-6449-6e6f-744e-656564454649",         // BIOS boot
+        "e3c9e316-0b5c-4db8-817d-f92df00215ae",         // Microsoft reserved
+        "de94bba4-06d1-4d40-a16a-bfd50179d6ac", "0x27", // Windows recovery
+        NULL
+    };
+    for (int i = 0; types[i]; i++)
+        if (!strcasecmp(v->ptype, types[i])) {
+            fail("%s is a boot or recovery partition and will not be changed", v->path);
+            return true;
+        }
+    return false;
 }
 
 static int probe(struct volume *v, int fd)
@@ -83,19 +164,26 @@ static int probe(struct volume *v, int fd)
     int rc = -1;
     blkid_probe p = blkid_new_probe();
     struct stat st;
-    const char *uuid, *type, *partid;
+    const char *uuid, *type, *partid, *scheme, *ptype, *offset;
     if (!p || fstat(fd, &st) || !S_ISBLK(st.st_mode)) goto done;
     v->dev = st.st_rdev;
-    char part[128];
-    snprintf(part, sizeof part, "/sys/dev/block/%u:%u/partition", major(v->dev), minor(v->dev));
-    if (access(part, F_OK) || ioctl(fd, BLKGETDISKSEQ, &v->seq) ||
-        ioctl(fd, BLKGETSIZE64, &v->bytes) || ioctl(fd, BLKSSZGET, &v->sector) ||
+    if (ioctl(fd, BLKGETDISKSEQ, &v->seq) || ioctl(fd, BLKGETSIZE64, &v->bytes) ||
+        placement(v) || ioctl(fd, BLKSSZGET, &v->sector) ||
         blkid_probe_set_device(p, fd, 0, 0) || blkid_probe_enable_partitions(p, 1) ||
         blkid_probe_set_superblocks_flags(p, BLKID_SUBLKS_DEFAULT | BLKID_SUBLKS_VERSION) ||
         blkid_probe_set_partitions_flags(p, BLKID_PARTS_ENTRY_DETAILS) || blkid_do_safeprobe(p) ||
         blkid_probe_has_value(p, "PTTYPE") ||
         blkid_probe_lookup_value(p, "TYPE", &type, NULL) ||
-        blkid_probe_lookup_value(p, "UUID", &uuid, NULL)) goto done;
+        blkid_probe_lookup_value(p, "UUID", &uuid, NULL) ||
+        // Read from the table on disk. A mismatch means the kernel still uses
+        // an older table and this node may cover a different partition.
+        blkid_probe_lookup_value(p, "PART_ENTRY_OFFSET", &offset, NULL) ||
+        strtoull(offset, NULL, 10) != v->start ||
+        blkid_probe_lookup_value(p, "PART_ENTRY_SCHEME", &scheme, NULL) ||
+        blkid_probe_lookup_value(p, "PART_ENTRY_TYPE", &ptype, NULL) ||
+        strlen(scheme) >= sizeof v->scheme || strlen(ptype) >= sizeof v->ptype) goto done;
+    strcpy(v->scheme, scheme);
+    strcpy(v->ptype, ptype);
     v->partuuid[0] = 0;
     if (!blkid_probe_lookup_value(p, "PART_ENTRY_UUID", &partid, NULL)) {
         if (strlen(partid) >= sizeof v->partuuid) goto done;
@@ -112,7 +200,7 @@ static int probe(struct volume *v, int fd)
         goto done;
     }
     if (!signature(p, v->type, &uuid) ||
-        (*v->spec && strcasecmp(v->spec + 5, uuid))) goto done;
+        (!strncmp(v->spec, "UUID=", 5) && strcasecmp(v->spec + 5, uuid))) goto done;
     if (!strcmp(v->type, "vfat")) {
         const char *version;
         if (blkid_probe_lookup_value(p, "VERSION", &version, NULL)) goto done;
@@ -124,6 +212,12 @@ static int probe(struct volume *v, int fd)
         // num_devices in the primary on-disk Btrfs superblock.
         uint64_t devices;
         if (pread(fd, &devices, 8, 65536+136) != 8 || le64toh(devices) != 1) goto done;
+    }
+    if (!strcmp(type, "f2fs")) {
+        // The first entry of the superblock's device list is empty unless the
+        // filesystem spans several devices.
+        char member;
+        if (pread(fd, &member, 1, 1024+2201) != 1 || member) goto done;
     }
     strcpy(v->uuid, uuid);
     rc = 0;
@@ -144,7 +238,7 @@ static int identify(struct volume *v, bool exclusive)
 
 static bool same_volume(const struct volume *a, const struct volume *b)
 {
-    return a->dev == b->dev && a->seq == b->seq && a->bytes == b->bytes &&
+    return a->dev == b->dev && a->seq == b->seq && a->bytes == b->bytes && a->start == b->start &&
            a->sector == b->sector && a->fat_bits == b->fat_bits && !strcmp(a->partuuid, b->partuuid) &&
            !strcmp(a->uuid, b->uuid) && !strcmp(a->pool_id, b->pool_id);
 }
@@ -197,14 +291,31 @@ static int dataset(struct volume *v, bool offline)
     return 0;
 }
 
+static bool realpath_spec(const char *name, char path[SPEC])
+{
+    char resolved[PATH_MAX];
+    if (!realpath(name, resolved) || strlen(resolved) >= SPEC) return false;
+    strcpy(path, resolved);
+    return true;
+}
+
+static int resolve(const char *spec, char path[SPEC])
+{
+    char *dev = blkid_evaluate_spec(spec, NULL);
+    bool ok = dev && realpath_spec(dev, path);
+    free(dev);
+    return ok ? 0 : fail("cannot resolve %s", spec);
+}
+
 static int pin(struct volume *v, bool offline)
 {
     if (zfs(v)) return dataset(v, offline);
-    char by_uuid[sizeof v->spec+32], resolved[PATH_MAX];
-    snprintf(by_uuid, sizeof by_uuid, "/dev/disk/by-uuid/%s", v->spec+5);
-    if (!realpath(by_uuid, resolved) || strlen(resolved) >= sizeof v->path)
-        return fail("cannot resolve %s", by_uuid);
-    strcpy(v->path, resolved);
+    // Decode fstab escapes here only. The decoder stops at a literal space, so
+    // it would truncate a label given on the command line.
+    char *plain = mnt_unmangle(v->spec);
+    int rc = plain ? resolve(plain, v->path) : -1;
+    free(plain);
+    if (rc) return -1;
     return identify(v, offline);
 }
 
@@ -234,6 +345,54 @@ static bool has_child(struct libmnt_table *table, const char *point)
     }
     mnt_free_iter(iter);
     return rc != 1;
+}
+
+// Different names can refer to one partition. A leftover record would mount it
+// with the wrong type after conversion.
+static bool aliased(const struct job *j)
+{
+    struct libmnt_table *table = mnt_new_table();
+    struct libmnt_iter *iter = mnt_new_iter(MNT_ITER_FORWARD);
+    FILE *f = fmemopen((char *)j->before, strlen(j->before), "r");
+    struct libmnt_fs *fs;
+    int rc = -1;
+    if (table && iter && f && !mnt_table_parse_stream(table, f, "fstab"))
+        while (!(rc = mnt_table_next_fs(table, iter, &fs))) {
+            const char *source = mnt_fs_get_source(fs), *target = mnt_fs_get_target(fs);
+            if (!source || (target && !strcmp(target, j->point))) continue;
+            char *dev = blkid_evaluate_spec(source, NULL);
+            struct stat st;
+            bool same = dev && !stat(dev, &st) && S_ISBLK(st.st_mode) &&
+                        (st.st_rdev == j->src.dev || st.st_rdev == j->dst.dev);
+            free(dev);
+            if (same) break;
+        }
+    if (f) fclose(f);
+    if (iter) mnt_free_iter(iter);
+    if (table) mnt_free_table(table);
+    if (rc == 1) return false;
+    fail("another fstab entry uses the selected partition or fstab is unreadable");
+    return true;
+}
+
+// btrfs-convert only accepts 4 KiB blocks. Small ext filesystems often use 1 KiB.
+static int direct_or_rewrite(struct job *j)
+{
+    uint32_t shift;
+    int fd = open(j->src.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return fail("cannot open %s: %m", j->src.path);
+    ssize_t n = pread(fd, &shift, sizeof shift, 1024+24);
+    close(fd);
+    if (n != sizeof shift) return fail("cannot read ext block size");
+    if (le32toh(shift) == 2) return 0;
+    char point[SPEC], spec[SPEC], id[37];
+    uuid_t uuid;
+    uuid_generate_random(uuid);
+    uuid_unparse_lower(uuid, id);
+    snprintf(spec, sizeof spec, "UUID=%s", id);
+    strcpy(point, j->point);
+    puts("Direct conversion needs 4 KiB blocks. Using a full rewrite instead.");
+    return prepare_same(j, point, "btrfs", spec);
 }
 
 int pin_devices(struct job *j)
@@ -271,6 +430,8 @@ int pin_devices(struct job *j)
     }
     if (!j->inplace && (pin(&j->dst, true) ||
         j->dst.dev == j->root.dev || j->dst.dev == j->src.dev)) goto done;
+    if (protected_type(&j->src) || protected_type(&j->dst) || aliased(j) ||
+        (j->inplace == DIRECT && direct_or_rewrite(j))) goto done;
     rc = 0;
 done:
     mnt_free_table(table);
@@ -302,7 +463,8 @@ int check_fs(const struct volume *v)
 {
     char *path = (char *)v->path;
     if (!strcmp(v->type, "xfs")) return run("xfs_repair", "-n", path);
-    if (!strcmp(v->type, "ext4")) return run("e2fsck", "-fn", path);
+    if (is_ext(v->type)) return run("e2fsck", "-fn", path);
+    if (!strcmp(v->type, "f2fs")) return run("fsck.f2fs", "--dry-run", path);
     if (!strcmp(v->type, "btrfs")) return run("btrfs", "check", "--readonly", path);
     if (is_fat(v->type)) return run("fsck.fat", "-n", path);
     if (!strcmp(v->type, "exfat")) return run("fsck.exfat", "-n", path);
@@ -326,9 +488,9 @@ int attach(const struct volume *v, char *dir, bool ro)
     unsigned long flags = MS_NODEV | MS_NOSUID | MS_NOEXEC | (ro ? MS_RDONLY : 0);
     const char *opts = NULL;
     if (ro) {
-        if (!strcmp(v->type, "ext4")) opts = "noload";
+        if (!strcmp(v->type, "ext4") || !strcmp(v->type, "ext3")) opts = "noload";
         if (!strcmp(v->type, "xfs")) opts = "norecovery";
-        if (!strcmp(v->type, "btrfs")) opts = "nologreplay";
+        if (!strcmp(v->type, "btrfs")) opts = "rescue=nologreplay";
     }
     if (!ro && !strcmp(v->type, "apfs")) opts = "readwrite";
     if (mount(v->path, dir, mount_type(v->type), flags, opts))
@@ -426,16 +588,94 @@ cleanup:
     return rc;
 }
 
-// Match the requested partition to exactly one live filesystem, then cross-check
-// its fstab record and the pinned identity. A ZFS mount names a dataset.
-int device_plan(struct job *j, const char *type, const char *path)
+bool whole_disk(const char *name)
+{
+    char path[SPEC], part[64];
+    struct stat st;
+    if (strncmp(name, "/dev/", 5) || !realpath_spec(name, path) || stat(path, &st) ||
+        !S_ISBLK(st.st_mode)) return false;
+    snprintf(part, sizeof part, "/sys/dev/block/%u:%u/partition",
+             major(st.st_rdev), minor(st.st_rdev));
+    return access(part, F_OK) && errno == ENOENT;
+}
+
+// Accept only an unused physical or virtual disk with no partitions and no
+// recognized contents. An empty partition table is cleared when requested.
+int blank_disk(struct volume *v, const char *name, bool clear)
 {
     struct stat st;
-    if (strncmp(path, "/dev/", 5) || stat(path, &st) || !S_ISBLK(st.st_mode))
-        return fail("expected a mounted data partition under /dev");
+    char sys[64], link[80];
+    if (!realpath_spec(name, v->path)) return fail("cannot resolve %s", name);
+    // The exclusive claim fails for mounts, swap, RAID, LVM and other holders,
+    // including those on a partition of this disk.
+    int fd = open(v->path, O_RDWR | O_EXCL | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return fail("disk is in use or not writable: %m");
+    int rc = -1;
+    uint64_t seq;
+    blkid_probe p = blkid_new_probe();
+    DIR *dir = NULL;
+    if (!p || fstat(fd, &st) || !S_ISBLK(st.st_mode)) goto done;
+    snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u", major(st.st_rdev), minor(st.st_rdev));
+    snprintf(link, sizeof link, "%s/device", sys);
+    if (access(link, F_OK)) {
+        fail("mapped and pseudo devices are unsupported");
+        goto done;
+    }
+    if (ioctl(fd, BLKGETDISKSEQ, &seq) || ioctl(fd, BLKGETSIZE64, &v->bytes) ||
+        ioctl(fd, BLKSSZGET, &v->sector) || v->bytes < 4*1024*1024 ||
+        (v->dev && (v->dev != st.st_rdev || v->seq != seq)) || !(dir = opendir(sys))) goto done;
+    v->dev = st.st_rdev;
+    v->seq = seq;
+    struct dirent *e;
+    while ((errno = 0, e = readdir(dir))) {
+        char child[NAME_MAX+16];
+        snprintf(child, sizeof child, "%s/partition", e->d_name);
+        if (*e->d_name != '.' && !faccessat(dirfd(dir), child, F_OK, 0)) {
+            fail("disk has partitions. Select one of them instead");
+            goto done;
+        }
+    }
+    if (errno || blkid_probe_set_device(p, fd, 0, 0) || blkid_probe_enable_partitions(p, 1))
+        goto done;
+    int found = blkid_do_safeprobe(p);
+    if (found == 1) {
+        rc = 0;
+        goto done;
+    }
+    // Reading the partition list discards the probed values, so check them first.
+    bool table = !found && !blkid_probe_has_value(p, "TYPE") && blkid_probe_has_value(p, "PTTYPE");
+    blkid_partlist parts = table ? blkid_probe_get_partitions(p) : NULL;
+    if (!parts || blkid_partlist_numof_partitions(parts)) {
+        fail("disk already contains a filesystem, partitions or other recognized data");
+        goto done;
+    }
+    rc = 0;
+    if (clear) {
+        // Clear both copies of the empty table. Builders refuse to replace it.
+        static char zero[1024*1024];
+        if (pwrite(fd, zero, sizeof zero, 0) != sizeof zero ||
+            pwrite(fd, zero, sizeof zero, v->bytes - sizeof zero) != sizeof zero ||
+            fsync(fd)) rc = -1;
+    }
+done:
+    if (dir) closedir(dir);
+    if (p) blkid_free_probe(p);
+    if (close(fd)) rc = -1;
+    return rc ? fail("%s was not formatted", v->path) : 0;
+}
+
+// Match the requested partition to exactly one live filesystem, then cross-check
+// its fstab record and the pinned identity. A ZFS mount names a dataset.
+int device_plan(struct job *j, const char *type, const char *name)
+{
+    struct stat st;
+    char path[SPEC];
+    if ((strncmp(name, "/dev/", 5) && !strchr(name, '=')) || resolve(name, path) ||
+        stat(path, &st) || !S_ISBLK(st.st_mode))
+        return fail("expected a mounted data partition path or tag");
     char part[128];
     snprintf(part, sizeof part, "/sys/dev/block/%u:%u/partition", major(st.st_rdev), minor(st.st_rdev));
-    if (access(part, F_OK)) return fail("whole disks and mapped devices are unsupported");
+    if (access(part, F_OK)) return fail("expected a partition. Mapped devices are unsupported");
     blkid_probe p = blkid_new_probe_from_filename(path);
     struct libmnt_table *t = mnt_new_table_from_file("/proc/self/mountinfo");
     struct libmnt_iter *it = mnt_new_iter(MNT_ITER_FORWARD);
@@ -465,10 +705,15 @@ int device_plan(struct job *j, const char *type, const char *path)
         point = mnt_fs_get_target(fs);
     }
     if (!strcmp(type, "zfs")) {
-        uuid_t id;
+        // Boot import finds the pool through this link. Cloned disks can share
+        // an identifier, so it must lead back to the selected partition.
+        struct stat linked;
+        char by_id[96];
         if (blkid_probe_lookup_value(p, "PART_ENTRY_UUID", &partid, NULL) ||
-            uuid_parse(partid, id) || uuid_is_null(id)) {
-            fail("creating ZFS requires a GPT partition UUID for boot import");
+            !valid_partuuid(partid) ||
+            snprintf(by_id, sizeof by_id, "/dev/disk/by-partuuid/%s", partid) >= (int)sizeof by_id ||
+            stat(by_id, &linked) || linked.st_rdev != st.st_rdev) {
+            fail("creating ZFS requires a unique partition UUID or MBR disk signature");
             goto done;
         }
         snprintf(target, sizeof target, POOL_PREFIX "%.36s/data", partid);

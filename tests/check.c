@@ -27,9 +27,9 @@ static int descriptors(void)
 static void matrix(void)
 {
     const char *types[] = {"xfs", "zfs", "ext4", "btrfs", "fat12", "fat16", "fat32",
-                           "exfat", "ntfs", "hfsplus", "apfs"};
+                           "exfat", "ntfs", "hfsplus", "apfs", "ext2", "ext3", "f2fs"};
     const char *mounts[] = {"xfs", "zfs", "ext4", "btrfs", "vfat", "vfat", "vfat",
-                            "exfat", "ntfs3", "hfsplus", "apfs"};
+                            "exfat", "ntfs3", "hfsplus", "apfs", "ext2", "ext3", "f2fs"};
     const int count = sizeof types / sizeof types[0];
     struct job j = {0};
     for (int i = 0; i < count; i++)
@@ -46,11 +46,13 @@ static void matrix(void)
             snprintf(expected, sizeof expected, "# keep\n%s  /data\t%s nodev,noexec%s 0 %d # end\n",
                      dst, mounts[k], k == 1 ? ",x-systemd.requires=zfs-import.target" :
                                      k == 10 ? ",readwrite" : "",
-                     k == 2 ? 2 : 0);
+                     is_ext(types[k]) ? 2 : 0);
             assert(!strcmp(j.after, expected));
             assert(!prepare_same(&j, "/data", types[k], NULL));
-            if (i == 2 && k == 3) {
+            if (is_ext(types[i]) && k == 3) {
                 assert(j.inplace == DIRECT && !strcmp(j.dst.spec, A));
+                assert(!prepare_same(&j, "/data", "btrfs", B));
+                assert(j.inplace == REWRITE && !strcmp(j.dst.spec, B));
             } else {
                 assert(j.inplace == REWRITE && strcmp(j.dst.spec, src));
                 struct job replay = {0};
@@ -69,7 +71,8 @@ static void matrix(void)
         RECORD "tank/data /old zfs defaults 0 0\n",
         RECORD "tmpfs /data/sub tmpfs defaults 0 0\n",
         A " /data xfs logdev=/dev/unknown 0 2", A " /data xfs rw 0",
-        "LABEL=ambiguous /data xfs defaults 0 0", "bad", "", NULL
+        "LABEL= /data xfs defaults 0 0", "LABEL=\"x /data xfs defaults 0 0",
+        "ID=ata-disk-part1 /data xfs defaults 0 0", "bad", "", NULL
     };
     for (int i = 0; bad[i]; i++) {
         strcpy(j.before, bad[i]);
@@ -82,6 +85,30 @@ static void matrix(void)
     assert(prepare(&j, "/data", "btrfs", NULL));
     assert(prepare(&j, "/data", "ext4", A));
     assert(prepare(&j, "/", "zfs", "tank/data"));
+}
+
+static void partitions(void)
+{
+    const char *sources[] = {"LABEL=my\\040disk", "PARTUUID=1234abcd-05", "PARTLABEL=data",
+                             "/dev/sdz5", "/dev/disk/by-id/ata-disk-part5", NULL};
+    struct job j = {0};
+    for (int i = 0; sources[i]; i++) {
+        snprintf(j.before, MAX_TABLE, "%s /data ext3 defaults 0 2\n", sources[i]);
+        assert(!prepare_same(&j, "/data", "f2fs", NULL) && j.inplace == REWRITE);
+        assert(!strncmp(j.after, "UUID=", 5) && !strcmp(j.src.spec, sources[i]));
+        assert(!prepare_same(&j, "/data", "btrfs", NULL) && j.inplace == DIRECT);
+        assert(!strncmp(j.after, sources[i], strlen(sources[i])));
+    }
+    // Destinations still need an unambiguous filesystem UUID.
+    assert(prepare(&j, "/data", "xfs", "LABEL=data") && prepare(&j, "/data", "xfs", "/dev/sdz6"));
+    assert(!prepare_same(&j, "/data", "zfs", "fsmorph_1234abcd-05/data"));
+    assert(strstr(j.after, "x-systemd.requires=fsmorph-import@fsmorph_1234abcd-05.service"));
+    assert(prepare_same(&j, "/data", "zfs", "fsmorph_00000000-05/data"));
+    assert(prepare_same(&j, "/data", "zfs", "fsmorph_1234abcd-05/data/x"));
+    const char *bad[] = {"", "1234abcd", "1234abcd-", "1234abcd-5", "1234abcg-05", "1234abcd-0/5",
+                         "../../1234-05", "00000000-0000-0000-0000-000000000000", NULL};
+    for (int i = 0; bad[i]; i++) assert(!valid_partuuid(bad[i]));
+    assert(valid_partuuid("1234abcd-0a") && valid_partuuid(&A[5]));
 }
 
 static void formats(void)
@@ -166,6 +193,7 @@ int main(void)
     char buf[MAX_TABLE];
     fixture(RECORD);
     int count = descriptors();
+    partitions();
     formats();
     if (getenv("FSMORPH_TEST_FAT")) large_fat();
     image_test();
@@ -204,5 +232,5 @@ int main(void)
                            "dst/link","fstab",BACKUP,NULL};
     for (int i = 0; files[i]; i++) assert(!unlink(files[i]));
     assert(!rmdir("src") && !rmdir("dst") && !chdir("/") && !rmdir(tmp));
-    puts("110 routes, cluster sizes, refusal, atomic update, copy and cleanup checks passed");
+    puts("182 routes, partition names, cluster sizes, refusal, atomic update, copy and cleanup checks passed");
 }

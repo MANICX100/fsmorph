@@ -1,3 +1,44 @@
+# Verification for 0.4.0
+
+Virtual machines received only newly created disk images. No host partition, boot image or shutdown job was used.
+
+## Coverage
+
+QEMU 11.1.4 with KVM ran Linux 7.4.0, and Ubuntu's 6.8.0-31 with OpenZFS 2.2.2 for the ZFS routes. Each guest ran the interactive CLI, unmounted its root and ran the shutdown worker. Service readiness, initramfs listings, udev links and the queue handoff were simulated. All 72 checks passed on the final source.
+
+| Area | Result |
+|---|---|
+| MBR logical partition | 12 conversions among ext2, ext3, ext4, F2FS, XFS and Btrfs, including direct ext2 and ext3 → Btrfs |
+| GPT partition | 6 conversions through exFAT, NTFS, FAT32, HFS+, F2FS and ext4 |
+| ZFS on MBR and GPT | 6 conversions to and from ZFS, including boot import by MBR identifier |
+| Selection | `/dev` paths, `LABEL=`, `PARTUUID=` and `PARTLABEL=` with a space, on the command line and in fstab |
+| Refusals | Disks with partitions, system disk, root, extended, EFI, aliased, overlapping, moved and unmounted partitions, stale tables, cloned MBR signatures |
+| Blank disks | 11 filesystems created, checked, mounted and written. Empty MBR and GPT tables replaced |
+| Occupied disks | All 11 whole-disk filesystems plus swap, mounted and loop devices refused |
+
+**Every conversion hashed the entire disk outside the selected partition before and after, including the partition table, gaps and randomly filled neighbours. The hashes always matched.** Refusals were checked the same way over the whole disk, and the other three disks stayed byte-identical while blank disks were formatted. Payloads were compared by SHA-256. Routes between Linux filesystems also checked hard links, symlinks, ownership, POSIX ACLs and xattrs.
+
+GCC, Clang address and undefined behaviour sanitizers, GCC's analyzer, ShellCheck and two identical staged installs passed. Valgrind reported 6,865 allocations and frees, zero errors and three inherited descriptors.
+
+## Fixes to existing behaviour
+
+- Btrfs sources failed to mount on Linux 7.4 because `nologreplay` was removed. `rescue=nologreplay` replaces it.
+- ext4 → Btrfs failed at shutdown when the source had 1 KiB blocks. These now use the verified rewrite.
+
+## Performance
+
+Twelve interleaved runs per build on a 340 MiB partition, in milliseconds. Ranges overlap on every route.
+
+| Route | 0.3.0 median (range) | 0.4.0 median (range) |
+|---|---:|---:|
+| ext4 → XFS | 345.5 (292–403) | 341.5 (290–372) |
+| ext4 → exFAT | 318 (301–323) | 329 (305–353) |
+| Direct ext4 → Btrfs | 34 (30–48) | 33.5 (32–46) |
+
+The sample ZFS plan took 471 and 473 µs before and 473 and 473 µs after, with 64 allocations totalling 14,944 bytes in both. Peak RSS was 3,184–3,228 KiB before and 3,280–3,472 KiB after. The unstripped build grew from 183,016 to 210,608 bytes.
+
+**Audit incomplete.** Physical hardware, a real dracut reboot, power loss, large datasets, partition tables other than GPT and MBR, 4 KiB-sector disks, external helper memory and kernel memory were not tested. APFS was not retested. These samples cannot exclude small regressions.
+
 # Verification for 0.3.0
 
 The tests used private regular files and isolated virtual machines. The guests received only new virtual disks. No host partitions, boot images or shutdown jobs were used for conversion.

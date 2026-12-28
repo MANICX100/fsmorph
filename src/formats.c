@@ -10,7 +10,7 @@ const char *format_name(const char *type)
 {
     static const char *const types[] = {
         "xfs", "zfs", "ext4", "btrfs", "fat12", "fat16", "fat32",
-        "ntfs", "exfat", "hfsplus", "apfs", NULL
+        "ntfs", "exfat", "hfsplus", "apfs", "ext2", "ext3", "f2fs", NULL
     };
     for (int i = 0; types[i]; i++)
         if (!strcasecmp(type, types[i])) return types[i];
@@ -23,6 +23,11 @@ bool is_fat(const char *type)
 {
     return !strcmp(type, "fat12") || !strcmp(type, "fat16") ||
            !strcmp(type, "fat32") || !strcmp(type, "vfat");
+}
+
+bool is_ext(const char *type)
+{
+    return !strncmp(type, "ext", 3);
 }
 
 const char *mount_type(const char *type)
@@ -51,6 +56,18 @@ bool valid_id(const char *type, const char *id)
         return strlen(id) == 16 && strspn(id, hex) == 16 && strcmp(id, "0000000000000000");
     uuid_t uuid;
     return !uuid_parse(id, uuid) && !uuid_is_null(uuid);
+}
+
+// GPT entries have a UUID. MBR entries, including logical partitions, use the
+// disk signature and partition number. A zero signature identifies nothing.
+bool valid_partuuid(const char *id)
+{
+    const char *hex = "0123456789abcdef";
+    size_t n = strlen(id);
+    uuid_t uuid;
+    if (n == 36) return !uuid_parse(id, uuid) && !uuid_is_null(uuid);
+    return (n == 11 || n == 12) && strspn(id, hex) == 8 && id[8] == '-' &&
+           strspn(id+9, hex) == n-9 && strncmp(id, "00000000", 8);
 }
 
 int cluster_size(const char *arg, uint64_t *size)
@@ -95,7 +112,8 @@ int geometry(const struct job *j, bool warn)
     return 0;
 }
 
-// Only the new loop image is passed to the builder. Let it decide which
+// Only a new loop image or a verified blank disk is passed to the builder. The
+// FAT and NTFS flags permit a device without partitions. Let it decide which
 // nonstandard layouts it can encode, and verify the result before transfer.
 int format_image(const struct volume *v, uint64_t cluster)
 {
@@ -117,13 +135,14 @@ int format_image(const struct volume *v, uint64_t cluster)
         snprintf(sector, sizeof sector, "%u", logical);
         snprintf(size, sizeof size, "%" PRIu64, cluster / logical);
         char *bits = (char *)v->type + 3;
-        return cluster ? run("mkfs.fat", "-F", bits, "-S", sector, "-s", size, path) :
-                         run("mkfs.fat", "-F", bits, "-S", sector, path);
+        return cluster ? run("mkfs.fat", "-I", "-F", bits, "-S", sector, "-s", size, path) :
+                         run("mkfs.fat", "-I", "-F", bits, "-S", sector, path);
     }
     if (!strcmp(v->type, "exfat"))
         return cluster ? run("mkfs.exfat", "-c", size, path) : run("mkfs.exfat", path);
     if (!strcmp(v->type, "ntfs"))
-        return cluster ? run("mkfs.ntfs", "-Q", "-c", size, path) : run("mkfs.ntfs", "-Q", path);
+        return cluster ? run("mkfs.ntfs", "-F", "-Q", "-c", size, path) :
+                         run("mkfs.ntfs", "-F", "-Q", path);
     if (!strcmp(v->type, "hfsplus"))
         return cluster ? run("mkfs.hfsplus", "-b", size, path) : run("mkfs.hfsplus", path);
     if (!strcmp(v->type, "apfs"))

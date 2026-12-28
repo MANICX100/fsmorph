@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define VERSION "0.3.0"
+#define VERSION "0.4.0"
 #define MAX_TABLE 65536
 #define SPEC 256
 #define QUEUE "/run/initramfs/fsmorph.job"
@@ -18,7 +18,8 @@ enum method { COPY, DIRECT, REWRITE };
 
 struct volume {
     char type[8], spec[SPEC], path[SPEC], uuid[37], pool_id[32], partuuid[37];
-    uint64_t seq, bytes;
+    char scheme[16], ptype[40];
+    uint64_t seq, bytes, start;
     dev_t dev;
     unsigned int sector;
     uint8_t fat_bits;
@@ -42,6 +43,10 @@ int prepare(struct job *job, const char *point, const char *type, const char *sp
 int commit_table(const char *dir, const struct job *job);
 int copy_tree(const char *source, const char *dest);
 bool empty_directory(const char *path);
+bool whole_disk(const char *name);
+int blank_disk(struct volume *v, const char *name, bool clear);
+int built(const char *path, const char *type, uint64_t cluster, char spec[SPEC]);
+int make_target(struct volume *v, char *pool, uint64_t cluster);
 int device_plan(struct job *job, const char *type, const char *path);
 int prepare_same(struct job *job, const char *point, const char *type, const char *saved);
 int import_pool(const char *name);
@@ -63,6 +68,8 @@ int queue_command(const char *cmd);
 const char *format_name(const char *type);
 const char *mount_type(const char *type);
 bool is_fat(const char *type);
+bool is_ext(const char *type);
+bool valid_partuuid(const char *id);
 bool limited_metadata(const char *type);
 bool supports_cluster_size(const char *type);
 bool valid_id(const char *type, const char *id);

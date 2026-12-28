@@ -36,6 +36,18 @@ static bool valid_spec(const char *type, const char *spec)
     return !strncmp(spec, "UUID=", 5) && valid_id(type, spec + 5);
 }
 
+// The source may use any stable or device name. It is resolved and pinned to
+// one mounted partition before scheduling.
+static bool valid_source(const char *type, const char *spec)
+{
+    static const char *const tags[] = {"LABEL=", "PARTUUID=", "PARTLABEL=", "/dev/", NULL};
+    if (strcmp(type, "zfs") && strlen(spec) < SPEC)
+        for (int i = 0; tags[i]; i++)
+            if (!strncmp(spec, tags[i], strlen(tags[i])))
+                return spec[strlen(tags[i])] && !strpbrk(spec, "\"'");
+    return valid_spec(type, spec);
+}
+
 static bool data_path(const char *s)
 {
     static const char *const protected[] = {
@@ -56,13 +68,13 @@ static bool data_path(const char *s)
 static bool generated_dataset(const char *spec)
 {
     const size_t n = strlen(POOL_PREFIX);
-    if (!spec || strncmp(spec, POOL_PREFIX, n) || strlen(spec) != n+41 ||
-        strcmp(spec+n+36, "/data")) return false;
-    char uuid[37];
-    uuid_t id;
-    memcpy(uuid, spec+n, 36);
-    uuid[36] = 0;
-    return !uuid_parse(uuid, id) && !uuid_is_null(id);
+    if (!spec || strncmp(spec, POOL_PREFIX, n)) return false;
+    char id[37];
+    size_t len = strcspn(spec+n, "/");
+    if (len >= sizeof id || strcmp(spec+n+len, "/data")) return false;
+    memcpy(id, spec+n, len);
+    id[len] = 0;
+    return valid_partuuid(id);
 }
 
 static int options(char *out, size_t size, char *opts, const char *from, const char *to,
@@ -119,7 +131,7 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
     if (!data_path(point))
         return fail("expected an absolute, non-system data mount point");
     if (!spec && strcmp(type, "btrfs"))
-        return fail("in place only supports ext4 to btrfs. Supply an existing destination");
+        return fail("in place only supports ext2, ext3 or ext4 to btrfs. Supply an existing destination");
     type = format_name(type);
     if (!type || (spec && !valid_spec(type, spec)))
         return fail("expected a supported filesystem and matching UUID or ZFS dataset");
@@ -159,9 +171,9 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
             continue;
         from = !strcmp(v[2], "vfat") ? "vfat" : format_name(v[2]);
         if (!from || n != 6 || (p && p[strspn(p, " \t")] && p[strspn(p, " \t")] != '#') ||
-            !valid_spec(from, v[0]) || strspn(v[4], "0123456789") != strlen(v[4]) ||
+            !valid_source(from, v[0]) || strspn(v[4], "0123456789") != strlen(v[4]) ||
             strspn(v[5], "0123456789") != strlen(v[5]))
-            return fail("need a six-field UUID or legacy ZFS data mount");
+            return fail("need a six-field partition or legacy ZFS data mount");
         memcpy(fields, v, sizeof fields);
         matches++;
     }
@@ -180,8 +192,8 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
     }
     if (!strcmp(from, type))
         return fail("source and destination types must differ");
-    if (!spec && strcmp(from, "ext4"))
-        return fail("in place only supports ext4 to btrfs. Supply an existing destination");
+    if (!spec && !is_ext(from))
+        return fail("in place only supports ext2, ext3 or ext4 to btrfs. Supply an existing destination");
     if (options(opts, sizeof opts, fields[3], from, type, fields[0], spec))
         return -1;
     strcpy(j->src.spec, fields[0]);
@@ -191,7 +203,7 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
     j->preview = fields[0] - copy;
 
     const char *replacement[] = { j->dst.spec, fields[1], mount_type(type), opts, "0",
-                                  !strcmp(type, "ext4") ? "2" : "0" };
+                                  is_ext(type) ? "2" : "0" };
     size_t prev = 0, used = 0;
     for (int i = 0; i < 6; i++) {
         size_t pos = fields[i] - copy, len = strlen(replacement[i]);
@@ -214,6 +226,7 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
 int prepare_same(struct job *j, const char *point, const char *type, const char *saved)
 {
     char spec[SPEC];
+    bool direct = !saved;
     type = format_name(type);
     if (!type) return fail("unknown target format");
     if (!saved) {
@@ -232,7 +245,7 @@ int prepare_same(struct job *j, const char *point, const char *type, const char 
     if (prepare(j, point, type, saved)) return -1;
     if (!strcmp(type, "zfs") && !generated_dataset(saved))
         return fail("expected a partition-specific ZFS pool name");
-    if (!strcmp(j->src.type, "ext4") && !strcmp(type, "btrfs"))
+    if (direct && is_ext(j->src.type) && !strcmp(type, "btrfs"))
         return prepare(j, point, type, NULL);
     j->inplace = REWRITE;
     return 0;

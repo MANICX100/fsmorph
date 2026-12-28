@@ -12,7 +12,6 @@
 #include <sys/statvfs.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
-#include <uuid/uuid.h>
 
 #define RAM "/fsmorph-ram"
 #define IMAGE "/.fsmorph-recovery.img"
@@ -25,9 +24,8 @@ static void pool_name(const struct volume *v, char name[SPEC])
 
 int import_pool(const char *name)
 {
-    uuid_t id;
     if (geteuid() || strncmp(name, POOL_PREFIX, strlen(POOL_PREFIX)) ||
-        uuid_parse(name + strlen(POOL_PREFIX), id))
+        !valid_partuuid(name + strlen(POOL_PREFIX)))
         return fail("invalid fsmorph pool");
     char pools[8192];
     if (capture(pools, "zpool", "list", "-H", "-o", "name")) return -1;
@@ -70,11 +68,16 @@ static int loop_open(int image, char path[SPEC], unsigned int sector)
     return loop;
 }
 
-static int make_target(struct volume *v, char *pool, uint64_t cluster)
+int make_target(struct volume *v, char *pool, uint64_t cluster)
 {
     char *id = v->spec + 5;
-    if (!strcmp(v->type, "ext4"))
-        return run("mkfs.ext4", "-q", "-U", id, v->path);
+    if (is_ext(v->type)) {
+        char builder[16];
+        snprintf(builder, sizeof builder, "mkfs.%s", v->type);
+        return run(builder, "-q", "-U", id, v->path);
+    }
+    if (!strcmp(v->type, "f2fs"))
+        return run("mkfs.f2fs", "-q", "-U", id, v->path);
     if (!strcmp(v->type, "btrfs"))
         return run("mkfs.btrfs", "-q", "-U", id, v->path);
     if (!strcmp(v->type, "xfs")) {
@@ -153,6 +156,7 @@ static int verify_target(const struct job *j)
     v.seq = j->src.seq;
     v.bytes = j->src.bytes;
     v.sector = j->src.sector;
+    v.start = j->src.start;
     strcpy(v.partuuid, j->src.partuuid);
     if (strcmp(v.type, "zfs")) {
         strcpy(v.uuid, v.spec+5);
