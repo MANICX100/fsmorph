@@ -13,6 +13,8 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/sysinfo.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
@@ -445,8 +447,52 @@ static int direct_or_rewrite(struct job *j)
     return prepare_same(j, point, "btrfs", spec);
 }
 
+// The system partition cannot hold its own staging image, so that needs memory
+// or a separate workspace, pinned in place of the usual root volume.
+static int pin_system(struct job *j)
+{
+    struct libmnt_table *table = mnt_new_table_from_file("/proc/self/mountinfo");
+    struct libmnt_fs *root = table ? mnt_table_find_target(table, "/", MNT_ITER_BACKWARD) : NULL;
+    struct statvfs used, space;
+    struct sysinfo info;
+    struct stat st;
+    int rc = -1;
+    if (!root || strcmp(mnt_fs_get_root(root), "/") ||
+        !matches(j->src.type, mnt_fs_get_fstype(root)) || stat(mnt_fs_get_source(root), &st) ||
+        pin(&j->src, false) || st.st_rdev != j->src.dev) {
+        fail("root must be a plain filesystem on one partition, without subvolumes or overlays");
+        goto done;
+    }
+    if (protected_type(&j->src) || aliased(j) || !simple_tree(&j->src, "/") ||
+        statvfs("/", &used) || sysinfo(&info)) goto done;
+    uint64_t need = (used.f_blocks - used.f_bfree) * (uint64_t)used.f_frsize;
+    if (*j->root.spec) {
+        struct libmnt_fs *fs = mnt_table_find_target(table, j->root.spec, MNT_ITER_BACKWARD);
+        if (!fs || (strcmp(mnt_fs_get_fstype(fs), "ext4") && strcmp(mnt_fs_get_fstype(fs), "xfs")) ||
+            strcmp(mnt_fs_get_root(fs), "/") || !realpath_spec(mnt_fs_get_source(fs), j->root.path)) {
+            fail("the workspace must be the mount point of an ext4 or XFS partition");
+            goto done;
+        }
+        strcpy(j->root.type, mnt_fs_get_fstype(fs));
+        if (identify(&j->root, false) || j->root.dev != mnt_fs_get_devno(fs) ||
+            j->root.dev == j->src.dev || statvfs(j->root.spec, &space)) goto done;
+        if ((uint64_t)space.f_bavail * space.f_frsize < need + need/8 + 256*1024*1024) {
+            fail("the workspace is too small for a copy of root");
+            goto done;
+        }
+    } else if ((uint64_t)info.totalram * info.mem_unit / 2 < need + need/8 + UINT64_C(768)*1024*1024) {
+        fail("root is too large to stage in memory. Choose another partition with --workspace MOUNT");
+        goto done;
+    }
+    rc = boot_ready(j);
+done:
+    if (table) mnt_free_table(table);
+    return rc ? fail("the system partition was not scheduled") : 0;
+}
+
 int pin_devices(struct job *j)
 {
+    if (j->sysroot) return pin_system(j);
     struct libmnt_table *table = mnt_new_table_from_file("/proc/self/mountinfo");
     if (!table) return fail("cannot read mount table");
     int rc = -1;
@@ -556,7 +602,8 @@ int detach(const char *dir)
 
 int root_table(const struct job *j, bool commit)
 {
-    if (j->unlisted) return 0;
+    // A rewritten system partition already contains its new fstab.
+    if (j->unlisted || j->sysroot) return 0;
     if (check_identity(&j->root) || attach(&j->root, ROOT, !commit)) return -1;
     char buf[MAX_TABLE];
     struct stat st;
@@ -620,6 +667,29 @@ static int convert(struct job *j)
     return 0;
 }
 
+// The kernel cannot request drivers by itself once the shutdown image is root.
+// Load them first. A driver that is really missing fails at its first use.
+static void load_drivers(const struct job *j)
+{
+    const struct volume *vols[] = {&j->root, &j->src, &j->dst};
+    char *args[12] = {"modprobe", "-q", "-a"};
+    int n = 3;
+    bool names = false;
+    if (j->inplace == REWRITE) args[n++] = "loop";
+    for (int i = 0; i < 3; i++) {
+        const char *type = vols[i]->type;
+        if (*type && strcmp(type, "zfs")) args[n++] = (char *)mount_type(type);
+        names |= supports_cluster_size(type);
+    }
+    if (names) {
+        args[n++] = "nls_cp437";
+        args[n++] = "nls_iso8859-1";
+        args[n++] = "nls_ascii";
+        args[n++] = "nls_utf8";
+    }
+    command(NULL, 0, args);
+}
+
 int execute(struct job *j)
 {
     if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL))
@@ -633,6 +703,7 @@ int execute(struct job *j)
             goto cleanup;
         }
     }
+    load_drivers(j);
     rc = convert(j);
 cleanup:
     while (n)
@@ -819,9 +890,19 @@ int device_plan(struct job *j, const char *type, const char *name)
             snprintf(tag, sizeof tag, "UUID=%s", uuid) >= (int)sizeof tag) goto done;
         source = tag;
     }
+    j->sysroot = next == 1 && !strcmp(point, "/");
+    if (*j->root.spec && !j->sysroot) {
+        fail("--workspace only applies to the system partition");
+        goto done;
+    }
+    if (j->sysroot && (pool || !system_type(type) || !system_type(detected))) {
+        fail("the system partition can be converted between ext4, XFS and Btrfs only");
+        goto done;
+    }
     if (next != 1 || read_table("/etc/fstab", j->before) ||
         unlisted(j, source, point, detected, st.st_rdev) ||
-        prepare_same(j, point, type, partid ? target : NULL) ||
+        (j->sysroot && j->unlisted) ||
+        prepare_same(j, point, type, j->sysroot ? tag : partid ? target : NULL) ||
         !matches(j->src.type, detected) ||
         pin_devices(j) || j->src.dev != st.st_rdev ||
         (partid && strcmp(partid, j->src.partuuid))) goto done;

@@ -13,7 +13,7 @@
 
 static const char usage[] =
     "fsmorph " VERSION "  UNSAFE - may cause permanent data loss or boot failure.\n"
-    "  fsmorph TYPE PARTITION|DISK [--cluster-size SIZE]\n"
+    "  fsmorph TYPE PARTITION|DISK [--cluster-size SIZE] [--workspace MOUNT]\n"
     "  fsmorph plan MOUNT TYPE [DEST] [--cluster-size SIZE] [--fstab FILE]\n"
     "  fsmorph schedule MOUNT TYPE [DEST] [--cluster-size SIZE] --accept-data-loss\n"
     "  fsmorph status | cancel\n"
@@ -22,6 +22,8 @@ static const char usage[] =
     "DISK without partitions or data is formatted at once.\n"
     "TYPE is xfs, zfs, ext2, ext3, ext4, btrfs, f2fs, fat12, fat16, fat32, ntfs, exfat,\n"
     "hfsplus or apfs.\n"
+    "The system partition converts between ext4, xfs and btrfs. MOUNT is another ext4\n"
+    "or xfs partition that holds the copy when memory is too small.\n"
     "SIZE is bytes, KiB or MiB for a new FAT, NTFS, exFAT, HFS+ or APFS image.\n"
     "DEST is an existing empty UUID=<uuid>\n"
     "or legacy pool/dataset for a separate copy. Only ext2, ext3 or\n"
@@ -71,9 +73,10 @@ static bool valid_job(const struct job *j)
     }
     if (!memchr(j->point, 0, SPEC) || !memchr(j->before, 0, MAX_TABLE) ||
         !memchr(j->after, 0, MAX_TABLE) || j->inplace > REWRITE || j->unlisted > 1 ||
-        (strcmp(j->root.type, "ext4") && strcmp(j->root.type, "xfs")))
+        j->sysroot > 1 || j->grub > 1 ||
+        (!(j->sysroot && !*j->root.type) && strcmp(j->root.type, "ext4") && strcmp(j->root.type, "xfs")))
         return false;
-    struct job check = {0};
+    struct job check = {.sysroot = j->sysroot};
     strcpy(check.before, j->before);
     int rc = j->inplace == REWRITE ?
              prepare_same(&check, j->point, j->dst.type, j->dst.spec) :
@@ -124,7 +127,12 @@ static int interactive(struct job *j)
             printf("After reboot, run fsmorph _import %.*s to import the pool.\n",
                    (int)strcspn(j->dst.spec, "/"), j->dst.spec);
     } else printf("Proposed fstab entry\n%.*s\n", (int)strcspn(record, "\n"), record);
-    if (j->inplace == REWRITE)
+    if (j->sysroot)
+        printf("THIS IS YOUR SYSTEM PARTITION. If the overwrite is interrupted, this computer will not\n"
+               "boot. Have rescue media and a tested backup ready. Do not turn it off.\n"
+               "The copy is built in %s. Boot settings, initramfs%s checked.\n",
+               *j->root.spec ? j->root.spec : "memory", j->grub ? " and GRUB" : "");
+    if (j->inplace == REWRITE && !j->sysroot)
         puts("This builds a new filesystem in RAM or on the root filesystem, then\n"
              "overwrites the original data. An interruption can destroy all data.");
     puts("Use at your own risk. The authors accept no responsibility for data loss\n"
@@ -256,6 +264,9 @@ int main(int argc, char **argv)
             custom = true;
         } else if (scheduled && !accepted && !strcmp(argv[i], "--accept-data-loss")) {
             accepted = true;
+        } else if (device && !*j.root.spec && !strcmp(argv[i], "--workspace") && i+1 < argc &&
+                   argv[i+1][0] == '/' && strlen(argv[i+1]) < SPEC) {
+            strcpy(j.root.spec, argv[++i]);
         } else if (!j.cluster && !strcmp(argv[i], "--cluster-size") && i+1 < argc) {
             if (cluster_size(argv[++i], &j.cluster)) return 2;
         } else if (!j.cluster && !strncmp(argv[i], "--cluster-size=", 15)) {

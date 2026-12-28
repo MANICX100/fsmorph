@@ -114,10 +114,20 @@ static int build_image(struct job *j, int image)
     int loop = loop_open(image, v.path, j->src.sector);
     if (loop < 0) return -1;
     int rc = -1;
-    if (!make_target(&v, pool, j->cluster) &&
+    // The new root keeps its UUID, but mkfs.btrfs refuses one it can see on
+    // another device. Hide the source node from it in this private namespace.
+    bool hide = j->sysroot && !strcmp(v.type, "btrfs");
+    if (hide && mount("/dev/null", j->src.path, NULL, MS_BIND, NULL)) {
+        close(loop);
+        return fail("cannot hide the source device: %m");
+    }
+    bool made = !make_target(&v, pool, j->cluster);
+    if (hide && detach(j->src.path)) made = false;
+    if (made &&
         (!supports_cluster_size(v.type) || !staged_identity(j, v.path)) &&
         !attach(&v, DST, false)) {
         rc = copy_files(SRC "/", DST "/", j);
+        if (!rc && j->sysroot) rc = commit_table(DST "/etc", j);
         if (detach(DST)) rc = -1;
     }
     if (*pool && run("zpool", "export", pool)) rc = -1;
@@ -129,7 +139,8 @@ static int build_image(struct job *j, int image)
     if (rc) return rc;
     loop = loop_open(image, v.path, j->src.sector);
     if (loop < 0) return -1;
-    if (check_fs(&v) || (supports_cluster_size(v.type) && staged_identity(j, v.path))) rc = -1;
+    if (check_fs(&v) || (supports_cluster_size(v.type) && staged_identity(j, v.path)) ||
+        (j->grub && grub_reads(v.path, SRC))) rc = -1;
     if (close(loop) || fsync(image)) rc = -1;
     return rc;
 }
@@ -144,21 +155,29 @@ int transfer_image(int image, int device, uint64_t bytes)
     unsigned char *buf = malloc(2*MIB);
     if (!buf) return fail("cannot allocate transfer buffers");
     int rc = -1;
+    const char *step = "";
+    uint64_t pos = 0;
     for (int verify = 0; verify < 2; verify++) {
-        for (uint64_t pos = 0; pos < bytes;) {
+        for (pos = 0; pos < bytes;) {
+            errno = 0;
+            step = "reading the new image";
             ssize_t n = bytes-pos < MIB ? bytes-pos : MIB;
             if (pread(image, buf, n, pos) != n) goto done;
+            step = verify ? "readback" : "writing";
             if (verify) {
                 if (pread(device, buf+MIB, n, pos) != n || memcmp(buf, buf+MIB, n))
                     goto done;
             } else if (pwrite(device, buf, n, pos) != n) goto done;
             pos += n;
         }
+        step = "flushing";
         if (!verify && (fsync(device) || fstat(device, &st) ||
             (S_ISBLK(st.st_mode) && ioctl(device, BLKFLSBUF)))) goto done;
     }
     rc = 0;
 done:
+    if (rc) fail("%s failed at byte %llu: %s", step, (unsigned long long)pos,
+                 errno ? strerror(errno) : "short transfer or different data");
     free(buf);
     if (rc) return fail("partition write or readback failed. Recovery required");
     return 0;
@@ -186,14 +205,15 @@ static int verify_target(const struct job *j)
     return rc;
 }
 
-static int staging_space(bool *ram, uint64_t *used)
+static int staging_space(const struct job *j, bool *ram, uint64_t *used)
 {
     struct statvfs fs;
     struct sysinfo info;
     if (statvfs(SRC, &fs) || sysinfo(&info)) return fail("cannot estimate staging space");
     *used = (fs.f_blocks - fs.f_bfree) * (uint64_t)fs.f_frsize;
     uint64_t budget = (uint64_t)info.freeram * info.mem_unit / 2;
-    *ram = budget > 256*MIB && *used < budget - 256*MIB;
+    // A chosen workspace also keeps a recovery copy if the overwrite is interrupted.
+    *ram = !(j->sysroot && *j->root.type) && budget > 256*MIB && *used < budget - 256*MIB;
     if (*ram) {
         char opt[64];
         snprintf(opt, sizeof opt, "size=%llu,mode=0700", (unsigned long long)budget);
@@ -218,17 +238,21 @@ int rewrite(struct job *j)
     uint64_t used = 0;
     int image = -1, rc = -1;
     const char *path = NULL;
-    if (simple_tree(&j->src, SRC) && !staging_space(&ram, &used)) {
+    if (simple_tree(&j->src, SRC) && !staging_space(j, &ram, &used)) {
+        if (!ram && !*j->root.type) {
+            fail("not enough free memory. Choose another partition with --workspace");
+            goto release_source;
+        }
         mounted = ram || (!check_identity(&j->root) && !attach(&j->root, ROOT, false));
         path = ram ? RAM IMAGE : ROOT IMAGE;
         if (mounted) {
             struct statvfs space;
             if (!ram && (statvfs(ROOT, &space) ||
                 (uint64_t)space.f_bavail * space.f_frsize < used + 128*MIB)) {
-                fail("insufficient estimated staging space on root");
+                fail("insufficient estimated staging space");
                 goto release_source;
             }
-            printf("Building sparse image in %s\n", ram ? "RAM" : "root filesystem");
+            printf("Building sparse image in %s\n", ram ? "RAM" : j->sysroot ? "the workspace" : "root filesystem");
             image = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
             if (image < 0) fail("cannot reserve staging file: %m");
             else rc = build_image(j, image);
@@ -244,20 +268,26 @@ release_source:
     int device = open_source(&j->src);
     if (device < 0) { rc = -1; goto done; }
     started = true;
-    rc = transfer_image(image, device, j->src.bytes);
+    // The original is gone once writing starts, so a transient error deserves
+    // another attempt. Never give up the only copy of a system held in memory.
+    for (int tries = 1; (rc = transfer_image(image, device, j->src.bytes)); tries++) {
+        if (tries >= 3 && !(ram && j->sysroot)) break;
+        fprintf(stderr, "Retrying in 10 seconds. Do not turn this computer off.\n");
+        sleep(10);
+    }
     if (close(device)) rc = -1;
     if (!rc) rc = verify_target(j);
 done:
     if (image >= 0) {
         close(image);
         if (!ram && started && rc)
-            fail("recovery image left on root at " IMAGE);
+            fail("recovery image left on the staging filesystem at " IMAGE);
         else if (unlink(path)) rc = fail("staging cleanup failed: %m");
     }
     if (mounted && detach(ram ? RAM : ROOT)) rc = -1;
     if (ram && rmdir(RAM)) rc = -1;
     if (rc) return fail("rewrite aborted. Inspect the partition before use");
     if (root_table(j, true)) return fail("partition rewritten but fstab needs manual inspection");
-    puts(j->unlisted ? "fsmorph: rewrite verified" : "fsmorph: rewrite verified and fstab updated");
+    puts(j->unlisted || j->sysroot ? "fsmorph: rewrite verified" : "fsmorph: rewrite verified and fstab updated");
     return 0;
 }

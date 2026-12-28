@@ -42,16 +42,34 @@ FAT, exFAT and NTFS targets receive file contents and representable file times. 
 
 The NTFS check is limited. Resolve dirty or hibernated volumes in Windows first. New HFS+ volumes are non-journaled. fsmorph never forces a journaled HFS+ mount writable. APFS requires the experimental Linux driver and apfsprogs. Use one unencrypted volume at index zero without snapshots or Fusion storage. APFS writes require `readwrite`, which fsmorph includes for writable mounts. The tested `mkapfs` creates 4 KiB blocks. A different requested size warns and fails image verification if the builder cannot produce it. Never use this workflow for a macOS system container.
 
+## System partition
+
+Converting `/` between ext4, XFS and Btrfs needs more preparation than a data partition.
+
+- **Initramfs.** Every installed kernel needs an initramfs with the new filesystem's driver and no recorded setting that conflicts with it. The running kernel's image also needs the fsmorph modules and, with `/boot` on the system partition, `grub2-fstest` (Fedora package `grub2-tools-extra`). If a check fails, fsmorph prints the command to run. **It replaces that kernel's boot image**, so keep another way to boot.
+- **Kernel command line.** `root=` must identify the partition by UUID, PARTUUID or device path. `rootflags=` and a conflicting `rootfstype=` are refused.
+- **Bootloader.** With `/boot` on the system partition, every EFI GRUB image found under `/boot/efi` or `/efi` must include the new filesystem's driver.
+- **Workspace.** `--workspace MOUNT` takes another mounted ext4 or XFS partition. Without it the copy must fit in memory.
+
+If the overwrite is interrupted and you used a workspace, boot rescue media, mount the workspace and write the image back. Check both names first, because this replaces the whole partition:
+
+```sh
+doas e2fsck -fn /mnt/work/.fsmorph-recovery.img    # xfs_repair -n or btrfs check --readonly for the others
+doas dd if=/mnt/work/.fsmorph-recovery.img of=/dev/SYSTEM_PARTITION bs=4M conv=fsync status=progress
+```
+
+If writing fails, the worker retries. While the only copy of a system is in memory it keeps retrying until the write succeeds, so do not switch the computer off. Once the new system boots, check it before removing `/etc/fstab.fsmorph.bak`.
+
 ## Storage layouts
 
-- The operating system lives on a separate plain XFS or ext4 partition. A data partition or disk must be mounted once. The `plan` and `schedule` commands also need a single six-field fstab entry, which can use `UUID=`, `LABEL=`, `PARTUUID=`, `PARTLABEL=`, a `/dev` path or a legacy ZFS dataset name. A rewrite replaces it with the new `UUID=`. Unsupported options, nested mounts and duplicate source records stop the plan.
+- For data conversions the operating system lives on a separate plain XFS or ext4 partition. A data partition or disk must be mounted once. The `plan` and `schedule` commands also need a single six-field fstab entry, which can use `UUID=`, `LABEL=`, `PARTUUID=`, `PARTLABEL=`, a `/dev` path or a legacy ZFS dataset name. A rewrite replaces it with the new `UUID=`. Unsupported options, nested mounts and duplicate source records stop the plan.
 - A ZFS source needs one online partition, an empty pool root with `mountpoint=none` and one unencrypted dataset with `mountpoint=legacy`, POSIX ACLs and xattrs. The pool must stay imported until the shutdown worker runs. The worker checks the pool and exports it before writing. No forced import is used.
 - The partition table on disk must match the one the kernel is using. Mapped devices such as LVM, RAID, LUKS and loop devices are unsupported.
 - F2FS filesystems that span several devices are refused.
 - A new ZFS pool uses the partition UUID in its name. MBR partitions use the disk signature and partition number, such as `1234abcd-05`. Pools on whole disks use a random UUID and are found by pool label at boot. Its legacy dataset is `fsmorph_<partition-uuid>/data`. The fstab dependency starts an import service for that pool during boot. The service uses the partition UUID link if the pool is absent. Existing datasets used for separate copies need normal boot import configured.
 - A separate destination must be unmounted and empty. An empty lost+found directory is allowed. A block destination is specified by UUID, for example `fsmorph plan /data ext4 UUID=168181e3-82ee-49e1-9df1-b5692f468721`. The plan command reads fstab only and uses illustrative new identifiers for rewrites. The device command resolves the actual partition and shows the proposed record before confirmation.
 - Space estimates use source filesystem usage. Compression, sparse files, metadata and sharing can make actual needs differ. The worker uses a tmpfs capped at half of free memory if the estimate plus 256 MiB fits. Otherwise it checks for the estimate plus 128 MiB on root. A failed staging or verification step aborts before the rewrite. A disk-backed image can temporarily fill root and can leave sensitive data in its free space.
-- Between XFS, ext2, ext3, ext4, Btrfs, F2FS and ZFS, [rsync](https://download.samba.org/pub/rsync/rsync.1) preserves numeric ownership, permissions, hard links, symbolic links, POSIX ACLs and supported extended attributes. Snapshots, quotas, reflink sharing, project IDs and filesystem-specific properties do not transfer. Review security labels, custom mount units and references to the old UUID outside fstab.
+- Between XFS, ext2, ext3, ext4, Btrfs, F2FS and ZFS, [rsync](https://download.samba.org/pub/rsync/rsync.1) preserves numeric ownership, permissions, hard links, symbolic links, POSIX ACLs and supported extended attributes. Snapshots, quotas, reflink sharing, project IDs and filesystem-specific properties do not transfer. With SELinux active, existing labels are copied and verified separately. Review custom mount units and references to the old UUID outside fstab.
 
 ## Shutdown and recovery
 

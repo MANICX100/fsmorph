@@ -96,6 +96,7 @@ static int options(char *out, size_t size, char *opts, const char *from, const c
         if (!strcmp(from, "xfs") && (!strcmp(opt, "inode64") || !strcmp(opt, "attr2")))
             continue;
         if (!strcmp(from, "apfs") && !strcmp(opt, "readwrite")) continue;
+        if (is_ext(from) && !is_ext(to) && !strcmp(opt, "errors=remount-ro")) continue;
         if (!strcmp(from, "zfs") && (!strcmp(opt, "x-systemd.requires=zfs-import.target") ||
                                      !strcmp(opt, dependency)))
             continue;
@@ -130,7 +131,8 @@ static int options(char *out, size_t size, char *opts, const char *from, const c
 // Change just one record, retaining whitespace, comments and unrelated bytes.
 int prepare(struct job *j, const char *point, const char *type, const char *spec)
 {
-    if (!data_path(point))
+    bool sysroot = j->sysroot && !strcmp(point, "/");
+    if (!sysroot && !data_path(point))
         return fail("expected an absolute, non-system data mount point");
     if (!spec && strcmp(type, "btrfs"))
         return fail("in place only supports ext2, ext3 or ext4 to btrfs. Supply an existing destination");
@@ -168,7 +170,7 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
         bool match = !strcmp(mp, point);
         bool nested = !strncmp(mp, point, strlen(point)) && mp[strlen(point)] == '/';
         free(mp);
-        if (nested || (spec && !strcasecmp(v[0], spec)))
+        if (nested || (spec && !strcasecmp(v[0], spec) && !(match && sysroot)))
             return fail("nested mount or destination already in fstab");
         if (!match)
             continue;
@@ -206,7 +208,7 @@ int prepare(struct job *j, const char *point, const char *type, const char *spec
     j->preview = fields[0] - copy;
 
     const char *replacement[] = { j->dst.spec, fields[1], mount_type(type), opts, "0",
-                                  is_ext(type) ? "2" : "0" };
+                                  !is_ext(type) ? "0" : sysroot ? "1" : "2" };
     size_t prev = 0, used = 0;
     for (int i = 0; i < 6; i++) {
         size_t pos = fields[i] - copy, len = strlen(replacement[i]);

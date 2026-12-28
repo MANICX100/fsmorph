@@ -1,3 +1,49 @@
+# Verification for 0.6.0
+
+All conversions ran in virtual machines without network cards, on newly created disk images. No host partition, boot image or shutdown job was used.
+
+## System partition
+
+A Fedora 45 guest (Linux 7.2.11, dracut, SELinux enforcing) booted through UEFI firmware and GRUB from a 4.2 GiB system partition with `/boot` inside it. **Every conversion used the real scheduler, a real reboot, the real dracut shutdown environment and a normal boot afterwards.** To save space the image left out firmware, network and graphics drivers and some documentation.
+
+| Case | Result |
+|---|---|
+| In memory, 5 GiB RAM | XFS → ext4 → Btrfs → XFS |
+| `--workspace`, 2.3 GiB RAM | XFS → ext4 → Btrfs, alternating with ext4 → XFS → Btrfs on a data partition in the same guest |
+| Power cut during the overwrite | Partition left half written. The workspace image passed `e2fsck`, was written back and the system booted |
+| Failing disk | The first flush returned an I/O error in three runs because the host's temporary storage was full. The retry completed each job |
+| Refusals | Unprepared initramfs, second kernel without an initramfs, recorded `rootfstype=`, GRUB without the driver, too little memory, NTFS, F2FS, whole system disk, EFI partition, FAT workspace, the partition as its own workspace |
+
+After each boot the root type, UUID and a manifest of 27,455 lines were compared. The manifest covers `/usr`, `/opt`, `/srv` and `/home`: file hashes, ownership, modes, timestamps, hard-link counts, SELinux labels and capabilities, plus hashes of `/etc`. Every manifest matched and no service failed.
+
+## Data partitions
+
+The full 0.5.0 suite was repeated on Linux 7.4.0, and Ubuntu's 6.8.0-31 with OpenZFS 2.2.2. All 72 checks passed, including 39 conversions. A hash of all data disks outside the selected device matched before and after every conversion.
+
+GCC, Clang address and undefined behaviour sanitizers, GCC's analyzer, ShellCheck and two identical staged installs passed. Valgrind reported 6,873 allocations and frees, zero errors and three inherited descriptors.
+
+## Fixes to existing behaviour
+
+These affected data conversions too, and earlier releases did not catch them because their tests simulated the shutdown handoff with SELinux off.
+
+- **Conversions that rewrite the partition stopped at a real reboot** if the loop driver was a module not already loaded. The original was untouched. The worker now loads the drivers it needs.
+- With SELinux enforcing, a source containing an unlabelled file failed to copy or verify. Labels are now copied and compared separately.
+- Write failures report the step, position and cause, and are retried.
+
+## Performance
+
+Ten interleaved runs per build on a 340 MiB partition, in milliseconds. Ranges overlap on every route.
+
+| Route | 0.5.0 median (range) | 0.6.0 median (range) |
+|---|---:|---:|
+| ext4 → XFS | 360 (302–382) | 347.5 (318–383) |
+| ext4 → exFAT | 345.5 (328–364) | 350.5 (324–373) |
+| Direct ext4 → Btrfs | 36.5 (30–45) | 31 (30–47) |
+
+The sample ZFS plan took 454 and 457 µs before and 457 and 457 µs after, with 64 allocations totalling 14,944 bytes in both. Peak RSS was 3,340–3,380 KiB before and 3,164–3,296 KiB after. The unstripped build grew from 221,720 to 261,944 bytes.
+
+**Audit incomplete.** Physical hardware, distributions other than Fedora, systemd-boot, Secure Boot, large systems, 4 KiB-sector disks, a power cut during an in-memory conversion, APFS, external helper memory and kernel memory were not tested. These samples cannot exclude small regressions.
+
 # Verification for 0.5.0
 
 Virtual machines received only newly created disk images. No host partition, boot image or shutdown job was used.

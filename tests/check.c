@@ -103,6 +103,15 @@ static void partitions(void)
     assert(!prepare_same(&j, "/run/media/me/My Stick", "ext4", NULL));
     assert(prepare_same(&j, "/run/data", "ext4", NULL) && prepare_same(&j, "/run/media", "ext4", NULL));
     strcpy(j.before, "PARTUUID=1234abcd-05 /data ext3 defaults 0 2\n");
+    // Only an explicit system job may use the root mount. It keeps its UUID.
+    struct job sys = {.before = "LABEL=os / ext4 errors=remount-ro 0 1\nUUID=ABCD-1234 /boot/efi vfat umask=0077 0 2\n"};
+    assert(prepare_same(&sys, "/", "btrfs", B));
+    sys.sysroot = 1;
+    assert(!prepare_same(&sys, "/", "btrfs", B) && sys.inplace == REWRITE);
+    assert(!strcmp(sys.after, B " / btrfs defaults 0 0\nUUID=ABCD-1234 /boot/efi vfat umask=0077 0 2\n"));
+    strcpy(sys.before, B " / xfs defaults 0 0\n");
+    assert(!prepare_same(&sys, "/", "ext4", B) && !strcmp(sys.after, B " / ext4 defaults 0 1\n"));
+    assert(prepare_same(&sys, "/boot", "ext4", B));
     // Destinations still need an unambiguous filesystem UUID.
     assert(prepare(&j, "/data", "xfs", "LABEL=data") && prepare(&j, "/data", "xfs", "/dev/sdz6"));
     assert(!prepare_same(&j, "/data", "zfs", "fsmorph_1234abcd-05/data"));

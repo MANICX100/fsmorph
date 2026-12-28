@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define VERSION "0.5.0"
+#define VERSION "0.6.0"
 #define MAX_TABLE 65536
 #define SPEC 256
 #define QUEUE "/run/initramfs/fsmorph.job"
@@ -28,7 +28,7 @@ struct volume {
 struct job {
     char version[16], point[SPEC];
     struct volume root, src, dst;
-    uint8_t inplace, unlisted;
+    uint8_t inplace, unlisted, sysroot, grub;
     uint64_t cluster;
     size_t preview;
     char before[MAX_TABLE], after[MAX_TABLE];
@@ -64,6 +64,10 @@ int pin_devices(struct job *job);
 int execute(struct job *job);
 int schedule(struct job *job);
 int queue_command(const char *cmd);
+
+bool system_type(const char *type);
+int boot_ready(struct job *j);
+int grub_reads(const char *device, const char *source);
 
 const char *format_name(const char *type);
 const char *mount_type(const char *type);

@@ -1,5 +1,8 @@
 #include "fsmorph.h"
 
+#include <fts.h>
+#include <limits.h>
+#include <sys/xattr.h>
 #include <dirent.h>
 #include <stdarg.h>
 #include <errno.h>
@@ -92,7 +95,60 @@ static bool empty(int fd, bool allow_lost)
 #define COPY_ARGS "rsync", flags, "--numeric-ids", \
                   limited ? "--modify-window=2" : "--modify-window=0", \
                   "--filter=-x system.*", "--filter=-x trusted.SGI_ACL_FILE", \
-                  "--filter=-x trusted.SGI_ACL_DEFAULT"
+                  extra
+
+static bool selinux_active(void)
+{
+    char line[128];
+    bool found = false;
+    FILE *f = fopen("/proc/filesystems", "re");
+    while (f && !found && fgets(line, sizeof line, f))
+        found = strstr(line, "selinuxfs");
+    if (f) fclose(f);
+    return found;
+}
+
+// SELinux never allows a label to be removed, so rsync cannot reproduce an
+// unlabelled file such as lost+found. Copy or compare the labels that exist.
+static int labels(const char *source, const char *dest, bool set)
+{
+    char *roots[] = {(char *)source, NULL};
+    size_t skip = strlen(source);
+    FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, NULL);
+    if (!tree) return fail("cannot read labels: %m");
+    int rc = 0;
+    FTSENT *e;
+    while (!rc && (errno = 0, e = fts_read(tree))) {
+        char path[PATH_MAX], names[4096], want[1024], have[1024];
+        if (e->fts_info == FTS_DP) continue;
+        if (e->fts_info == FTS_DNR || e->fts_info == FTS_ERR || e->fts_info == FTS_NS) {
+            errno = e->fts_errno;
+            rc = fail("cannot read %s: %m", e->fts_path);
+            break;
+        }
+        ssize_t n = llistxattr(e->fts_path, names, sizeof names);
+        bool labelled = n < 0 && errno == ERANGE;
+        for (char *p = names; n > 0 && p < names + n; p += strlen(p) + 1)
+            labelled |= !strcmp(p, "security.selinux");
+        if (!labelled) {
+            if (n < 0 && errno != ENOTSUP) rc = fail("labels of %s: %m", e->fts_path);
+            continue;
+        }
+        n = lgetxattr(e->fts_path, "security.selinux", want, sizeof want);
+        if (n < 0 && errno == ENODATA) continue;
+        if (n < 0 || snprintf(path, sizeof path, "%s/%s", dest, e->fts_path + skip) >= (int)sizeof path) {
+            rc = fail("cannot read the label of %s", e->fts_path);
+            break;
+        }
+        ssize_t m = lgetxattr(path, "security.selinux", have, sizeof have);
+        if (m == n && !memcmp(want, have, n)) continue;
+        if (!set || lsetxattr(path, "security.selinux", want, n, 0))
+            rc = fail("label of %s was not reproduced", e->fts_path);
+    }
+    if (!rc && errno) rc = fail("cannot read labels: %m");
+    fts_close(tree);
+    return rc;
+}
 
 int copy_files(const char *source, const char *dest, const struct job *job)
 {
@@ -100,20 +156,26 @@ int copy_files(const char *source, const char *dest, const struct job *job)
     bool no_xattrs = job && (!strcmp(job->src.type, "hfsplus") ||
                              !strcmp(job->dst.type, "hfsplus") || !strcmp(job->src.type, "ntfs"));
     char *flags = limited ? "-rltDxO" : no_xattrs ? "-aHSx" : "-aHAXSx";
+    bool relabel = !limited && !no_xattrs && selinux_active();
+    char *extra = relabel ? "--filter=-x security.selinux" : "--filter=-x trusted.SGI_ACL_DEFAULT";
     if (!empty(open(dest, O_DIRECTORY | O_NOFOLLOW), true))
         return fail("destination must be empty");
-    if (run(COPY_ARGS, "--", (char *)source, (char *)dest))
+    if (run(COPY_ARGS, "--", (char *)source, (char *)dest) ||
+        (relabel && labels(source, dest, true)))
         return -1;
     int fd = open(dest, O_DIRECTORY | O_NOFOLLOW);
     if (fd < 0) return fail("destination: %m");
     int rc = syncfs(fd);
     close(fd);
     if (rc) return fail("destination sync failed");
-    char changes[4096];
+    char changes[4096] = "";
     if (capture(changes, COPY_ARGS, "--dry-run",
                 "--checksum", "--itemize-changes", "--", (char *)source, (char *)dest)
-        || *changes)
+        || *changes) {
+        fprintf(stderr, "Differences found by rsync\n%s", changes);
         return fail("copy verification failed. Keeping original fstab");
+    }
+    if (relabel && labels(source, dest, false)) return -1;
     // Two distinct names can resolve to one file on a case-insensitive
     // destination, even when both checksums agree. Compare names in reverse
     // against the original directory entries. This is always a dry run.

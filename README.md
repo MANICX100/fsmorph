@@ -7,7 +7,7 @@
 ![C11](https://img.shields.io/badge/toolchain-C11-blue)
 ![License unspecified](https://img.shields.io/badge/license-unspecified-lightgrey)
 
-**fsmorph** changes the filesystem on a mounted Linux data partition or disk during a reboot, and formats blank disks on the spot. It supports **XFS, ZFS, ext2, ext3, ext4, Btrfs, F2FS, FAT12, FAT16, FAT32, NTFS, exFAT, HFS+ and APFS**. Give it the filesystem you want and the partition or disk you use today. It detects the current filesystem, keeps the mount point and updates `/etc/fstab`.
+**fsmorph** changes the filesystem on a mounted Linux partition or disk during a reboot, including the system partition, and formats blank disks on the spot. It supports **XFS, ZFS, ext2, ext3, ext4, Btrfs, F2FS, FAT12, FAT16, FAT32, NTFS, exFAT, HFS+ and APFS**. Give it the filesystem you want and the partition or disk you use today. It detects the current filesystem, keeps the mount point and updates `/etc/fstab`.
 
 > [!CAUTION]
 > **fsmorph is experimental and inherently dangerous.** You're welcome to use it at your own risk. The authors accept no responsibility for lost data, damage to your computer or an unbootable system. Keep an independent, tested backup. An interrupted rewrite can destroy the entire partition.
@@ -15,7 +15,7 @@
 ## Install
 
 ```sh
-git clone --depth=2 --branch v0.5.0 https://github.com/MANICX100/fsmorph.git && make -C fsmorph && doas make -C fsmorph install
+git clone --depth=2 --branch v0.6.0 https://github.com/MANICX100/fsmorph.git && make -C fsmorph && doas make -C fsmorph install
 ```
 
 The build uses a C11 compiler, Make and development headers for libblkid, libmount and libuuid. `sudo` also works in place of `doas`. Reboot jobs need systemd and dracut. [One-time setup and recovery](SETUP.md) covers the filesystem tools and shutdown image.
@@ -42,7 +42,7 @@ These are independent examples. Only one job can be pending. To try the planner 
 
 ### Partitions and whole disks
 
-**Any GPT or MBR partition** can be selected, including MBR logical partitions. fsmorph writes only inside the selected partition. The partition table, its type codes and every other partition stay as they are. Boot, EFI and Windows recovery partitions are refused, and so are overlapping partitions, partitions that moved after scheduling and partitions named by a second fstab entry.
+**Any GPT or MBR partition** can be selected, including MBR logical partitions. fsmorph writes only inside the selected partition. The partition table, its type codes and every other partition stay as they are. Separate boot, EFI and Windows recovery partitions are refused, and so are overlapping partitions, partitions that moved after scheduling and partitions named by a second fstab entry.
 
 **Whole disks** work too. fsmorph picks the action from what the disk holds:
 
@@ -62,6 +62,22 @@ doas fsmorph ext4 /dev/sdb
 Partitions of 8 MiB or less, such as the ZFS reserved area, don't count as usable. Data without a signature libblkid recognizes cannot be detected, so check the device name before typing `FORMAT`.
 
 **An fstab entry is optional.** Without one, as with removable media on a desktop, the mounted filesystem is still converted and fstab stays unchanged. A new ZFS pool then needs importing after the reboot, using the command fsmorph prints.
+
+### System partition
+
+The partition mounted at `/` can be converted between **ext4, XFS and Btrfs**. It keeps its UUID, so the bootloader entries and `root=UUID=` stay valid.
+
+```sh
+doas fsmorph ext4 /dev/nvme0n1p2
+doas fsmorph ext4 /dev/nvme0n1p2 --workspace /home    # Build the copy on another partition
+```
+
+> [!WARNING]
+> **If the overwrite is interrupted, the computer will not boot.** The new copy is built in memory unless `--workspace` names a mounted ext4 or XFS partition with enough free space. Prefer a workspace: it keeps a recovery image if power fails. A copy held in memory is lost with the power.
+
+fsmorph refuses to queue the job unless every installed kernel's initramfs can mount the new filesystem, the kernel command line fits it and, when `/boot` is on the system partition, the installed EFI GRUB can read it. If an initramfs needs rebuilding, it prints the dracut command. Before overwriting anything, GRUB's own reader checks the boot files in the new copy. [Requirements and recovery](SETUP.md#system-partition).
+
+The EFI partition, a separate `/boot` partition, BIOS GRUB with `/boot` on the system partition, and ZFS or F2FS system partitions are not supported.
 
 ## Cluster sizes and compatibility
 
@@ -87,7 +103,7 @@ Unusual sizes get a warning. A cluster must occupy whole logical sectors and lea
 
 **Separate destination** mode keeps the original data intact. For example, `doas fsmorph schedule /data zfs tank/data --accept-data-loss` queues a copy to an existing empty legacy dataset.
 
-Supported sources are mounted data filesystems on one partition or disk. Root, boot, RAID, LVM, encrypted mappings, nested mounts, Btrfs subvolumes and ZFS pools with snapshots or additional datasets are outside the same-partition workflow. A ZFS target on a partition needs a GPT partition UUID or a unique MBR disk signature.
+Supported sources are mounted data filesystems on one partition or disk. Separate boot partitions, RAID, LVM, encrypted mappings, nested mounts, Btrfs subvolumes and ZFS pools with snapshots or additional datasets are outside the same-partition workflow. A ZFS target on a partition needs a GPT partition UUID or a unique MBR disk signature.
 
 ## Benchmarks
 
