@@ -14,6 +14,6 @@ jobs:
           apt-get install -y --no-install-recommends gcc make libc6-dev libmount-dev libblkid-dev uuid-dev rsync shellcheck dosfstools
       - name: Run file tests
         run: |
-          shellcheck dracut/*.sh tests/*.sh
+          shellcheck dracut/*.sh tests/*.sh 99-fsmorph.install
           FSMORPH_TEST_FAT=1 make CFLAGS="-O2 -g -Werror" test
           make install DESTDIR="$(mktemp -d)"

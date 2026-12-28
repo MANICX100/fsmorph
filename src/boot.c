@@ -153,9 +153,9 @@ static int kernels(char names[MAX_KERNELS][SPEC])
         if (len >= SPEC) continue;
         memcpy(names[n], start, len);
         names[n][len] = 0;
-        snprintf(path, sizeof path, "/boot/vmlinuz-%s", names[n]);
+        snprintf(path, sizeof path, "/boot/vmlinuz-%.255s", names[n]);
         if (access(path, F_OK)) {
-            snprintf(path, sizeof path, "/lib/modules/%s/vmlinuz", names[n]);
+            snprintf(path, sizeof path, "/lib/modules/%.255s/vmlinuz", names[n]);
             if (access(path, F_OK)) continue;
         }
         n++;
@@ -277,7 +277,7 @@ static int render(char text[MAX_TABLE], const char *uuid, const char *dataset)
     if (dataset) {
         int all = kernels(names);
         for (int i = 0; i < all; i++) {
-            snprintf(path, sizeof path, "/boot/initramfs-%s.img", names[i]);
+            snprintf(path, sizeof path, "/boot/initramfs-%.255s.img", names[i]);
             if (!access(path, F_OK) && has_module(names[i], "zfs", buf)) {
                 if (i != n) strcpy(names[n], names[i]);
                 n++;
